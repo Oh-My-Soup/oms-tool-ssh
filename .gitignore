@@ -1,0 +1,7 @@
+/target
+*.db
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.secret
+*.key

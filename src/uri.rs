@@ -1,0 +1,350 @@
+//! `ssh://<session-name>/<path>` (and single-hop `/ssh:[user@]host[#port]:<path>` TRAMP)
+//! internal URI parser and session resolver (faithful to upstream `ssh/remote-path.ts`).
+
+use crate::security::{
+    parse_port_str, parse_ssh_destination, validate_no_control_chars, validate_session_name,
+    validate_ssh_host, validate_ssh_user,
+};
+use crate::ssh_config::SshConfigFile;
+use crate::types::{SshEndpoint, SshError, DEFAULT_SSH_PORT};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Parsed syntax of an `ssh://` URI or single-hop `/ssh:` TRAMP path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedSshUri {
+    pub raw_authority: String,
+    pub host_or_session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    pub remote_path: String,
+    pub home_relative: bool,
+}
+
+/// Resolved SSH location binding a session/endpoint to a decoded remote path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedSshLocation {
+    pub session_name: String,
+    pub endpoint: SshEndpoint,
+    pub remote_path: String,
+    pub home_relative: bool,
+}
+
+fn percent_decode(input: &str) -> Result<String, SshError> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(SshError::InvalidArgument(format!(
+                    "truncated percent-escape in SSH URI `{input}`"
+                )));
+            }
+            let hi = hex_val(bytes[i + 1]).ok_or_else(|| {
+                SshError::InvalidArgument(format!("invalid percent-escape in `{input}`"))
+            })?;
+            let lo = hex_val(bytes[i + 2]).ok_or_else(|| {
+                SshError::InvalidArgument(format!("invalid percent-escape in `{input}`"))
+            })?;
+            let decoded_byte = (hi << 4) | lo;
+            if decoded_byte == 0 {
+                return Err(SshError::OptionInjectionBlocked(
+                    "percent-encoded NUL byte (%00) is forbidden in SSH URI".to_owned(),
+                ));
+            }
+            out.push(decoded_byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|e| {
+        SshError::InvalidArgument(format!("SSH URI percent-decoding produced non-UTF-8: {e}"))
+    })
+}
+
+const fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Parse an `ssh://<session-or-host>/<absolute-path>` URI (or single-hop `/ssh:host:/path` TRAMP string).
+pub fn parse_ssh_uri(input: &str) -> Result<ParsedSshUri, SshError> {
+    validate_no_control_chars(input, "SSH URI")?;
+
+    if input.starts_with("/ssh:") || input.starts_with("/SSH:") {
+        return parse_tramp_ssh(input);
+    }
+
+    let rest = input
+        .strip_prefix("ssh://")
+        .or_else(|| input.strip_prefix("SSH://"))
+        .ok_or_else(|| {
+            SshError::InvalidArgument(format!(
+                "expected `ssh://<session-or-host>/<absolute-path>`, got `{input}`"
+            ))
+        })?;
+
+    if rest.contains('?') {
+        return Err(SshError::InvalidArgument(
+            "ssh:// does not support URL query strings (`?`); percent-encode literal `?` as `%3F`"
+                .to_owned(),
+        ));
+    }
+    if rest.contains('#') {
+        return Err(SshError::InvalidArgument(
+            "ssh:// does not support URL fragments (`#`); percent-encode literal `#` as `%23`"
+                .to_owned(),
+        ));
+    }
+
+    let slash_idx = rest.find('/').ok_or_else(|| {
+        SshError::InvalidArgument(format!(
+            "ssh:// URI `{input}` requires an explicit absolute path starting with `/`"
+        ))
+    })?;
+
+    let authority_encoded = &rest[..slash_idx];
+    let raw_pathname = &rest[slash_idx..];
+
+    if authority_encoded.is_empty() {
+        return Err(SshError::InvalidArgument(
+            "ssh:// requires a session name or host authority".to_owned(),
+        ));
+    }
+
+    // Check for forbidden password in userinfo BEFORE percent-decoding so encoded session names stay distinct.
+    if let Some(at_pos) = authority_encoded.rfind('@') {
+        let userinfo = &authority_encoded[..at_pos];
+        if userinfo.is_empty() {
+            return Err(SshError::InvalidArgument(
+                "ssh:// URI contains empty username before `@`".to_owned(),
+            ));
+        }
+        if userinfo.contains(':') {
+            return Err(SshError::RawSecretRejected(
+                "ssh:// forbids embedding passwords in URLs (R19); open a named session with opaque SecretHandleId instead"
+                    .to_owned(),
+            ));
+        }
+    }
+
+    let decoded_authority = percent_decode(authority_encoded)?;
+    validate_session_name(&decoded_authority)?;
+
+    // Determine whether authority carries explicit literal `user@` or `:port` markers vs an encoded session name.
+    let (username, host_or_session, port) = if authority_encoded.contains('@')
+        || (authority_encoded.contains(':') && !authority_encoded.ends_with(']'))
+    {
+        let dest = parse_ssh_destination(&decoded_authority)?;
+        (dest.username, dest.host, dest.port)
+    } else {
+        let h = validate_ssh_host(&decoded_authority)?;
+        (None, h, None)
+    };
+
+    // Home-relative check happens on raw pathname BEFORE percent-decoding (`/ %7E /` stays literal!).
+    let home_relative = raw_pathname == "/~" || raw_pathname.starts_with("/~/");
+    if raw_pathname.starts_with("/~") && !home_relative {
+        return Err(SshError::InvalidArgument(
+            "ssh:// named-user `/~user` paths are unsupported; use `/~/` for the connected account's HOME"
+                .to_owned(),
+        ));
+    }
+
+    let decoded_path = percent_decode(raw_pathname)?;
+    if !decoded_path.starts_with('/') {
+        return Err(SshError::InvalidArgument(
+            "ssh:// requires an absolute path starting with `/`".to_owned(),
+        ));
+    }
+
+    let remote_path = if home_relative {
+        // Strip leading `/~` -> `""` or `"/subpath"` relative to remote `$HOME`.
+        let tail = &decoded_path[2..];
+        if tail.is_empty() {
+            "~".to_owned()
+        } else {
+            format!("~{tail}")
+        }
+    } else {
+        decoded_path
+    };
+
+    Ok(ParsedSshUri {
+        raw_authority: decoded_authority,
+        host_or_session,
+        username,
+        port,
+        remote_path,
+        home_relative,
+    })
+}
+
+fn parse_tramp_ssh(input: &str) -> Result<ParsedSshUri, SshError> {
+    let after_prefix = &input[5..]; // after `/ssh:`
+    let mut in_brackets = false;
+    let mut delim_idx = None;
+    for (idx, ch) in after_prefix.char_indices() {
+        match ch {
+            '[' => {
+                if in_brackets {
+                    return Err(SshError::InvalidArgument(
+                        "nested `[` in TRAMP SSH authority".to_owned(),
+                    ));
+                }
+                in_brackets = true;
+            }
+            ']' => {
+                if !in_brackets {
+                    return Err(SshError::InvalidArgument(
+                        "unmatched `]` in TRAMP SSH authority".to_owned(),
+                    ));
+                }
+                in_brackets = false;
+            }
+            ':' if !in_brackets => {
+                delim_idx = Some(idx);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let idx = delim_idx.ok_or_else(|| {
+        SshError::InvalidArgument(
+            "malformed TRAMP SSH path; expected `/ssh:[user@]host[#port]:/path`".to_owned(),
+        )
+    })?;
+    if in_brackets {
+        return Err(SshError::InvalidArgument(
+            "unclosed `[` in TRAMP SSH authority".to_owned(),
+        ));
+    }
+
+    let authority = &after_prefix[..idx];
+    let remote_raw = &after_prefix[idx + 1..];
+    if authority.contains('|') {
+        return Err(SshError::InvalidArgument(
+            "TRAMP multi-hop (`|`) paths are unsupported".to_owned(),
+        ));
+    }
+
+    let (username, host_and_port) = match authority.split_once('@') {
+        Some((u, rest)) => {
+            if u.contains(':') || rest.contains('@') {
+                return Err(SshError::RawSecretRejected(
+                    "passwords or multiple `@` markers are forbidden in TRAMP SSH paths".to_owned(),
+                ));
+            }
+            (Some(validate_ssh_user(u)?), rest)
+        }
+        None => (None, authority),
+    };
+
+    let (host_str, port) = match host_and_port.split_once('#') {
+        Some((h, p)) => (h, Some(parse_port_str(p, "TRAMP")?)),
+        None => (host_and_port, None),
+    };
+    let host = validate_ssh_host(host_str)?;
+    let home_relative = !remote_raw.starts_with('/');
+    if remote_raw.starts_with('~') && remote_raw != "~" && !remote_raw.starts_with("~/") {
+        return Err(SshError::InvalidArgument(
+            "TRAMP named-user `~user` home paths are unsupported".to_owned(),
+        ));
+    }
+
+    let canonical_auth = format!(
+        "{}{}{}",
+        username
+            .as_deref()
+            .map(|u| format!("{u}@"))
+            .unwrap_or_default(),
+        host,
+        port.map(|p| format!(":{p}")).unwrap_or_default()
+    );
+
+    Ok(ParsedSshUri {
+        raw_authority: canonical_auth,
+        host_or_session: host,
+        username,
+        port,
+        remote_path: if remote_raw.is_empty() {
+            "~".to_owned()
+        } else {
+            remote_raw.to_owned()
+        },
+        home_relative,
+    })
+}
+
+/// Resolve an `ssh://` URI against open session endpoints and an optional `~/.ssh/config`.
+pub fn resolve_ssh_uri(
+    input: &str,
+    open_sessions: &BTreeMap<String, SshEndpoint>,
+    ssh_config: Option<&SshConfigFile>,
+) -> Result<ResolvedSshLocation, SshError> {
+    let parsed = parse_ssh_uri(input)?;
+
+    // 1. Direct match against an open named session without user/port overrides.
+    if parsed.username.is_none() && parsed.port.is_none() {
+        if let Some(ep) = open_sessions
+            .get(&parsed.raw_authority)
+            .or_else(|| open_sessions.get(&parsed.host_or_session))
+        {
+            return Ok(ResolvedSshLocation {
+                session_name: parsed.raw_authority.clone(),
+                endpoint: ep.clone(),
+                remote_path: parsed.remote_path,
+                home_relative: parsed.home_relative,
+            });
+        }
+    } else if open_sessions.contains_key(&parsed.raw_authority) {
+        // Exact match when the session's own default name is `user@host:port`.
+        let ep = &open_sessions[&parsed.raw_authority];
+        return Ok(ResolvedSshLocation {
+            session_name: parsed.raw_authority.clone(),
+            endpoint: ep.clone(),
+            remote_path: parsed.remote_path,
+            home_relative: parsed.home_relative,
+        });
+    } else if open_sessions.contains_key(&parsed.host_or_session) {
+        return Err(SshError::InvalidArgument(format!(
+            "ssh:// user/port overrides are not allowed for open session `{}`; use `ssh://{}/...`",
+            parsed.host_or_session, parsed.host_or_session
+        )));
+    }
+
+    // 2. Fall back to ~/.ssh/config resolution or literal host endpoint.
+    let cfg_resolved = ssh_config
+        .map(|cfg| cfg.resolve(&parsed.host_or_session))
+        .unwrap_or_default();
+    let host = cfg_resolved
+        .hostname
+        .unwrap_or_else(|| parsed.host_or_session.clone());
+    let username = parsed.username.or(cfg_resolved.user);
+    let explicit_port = parsed.port.is_some() || cfg_resolved.port.is_some();
+    let port = parsed
+        .port
+        .or(cfg_resolved.port)
+        .unwrap_or(DEFAULT_SSH_PORT);
+
+    Ok(ResolvedSshLocation {
+        session_name: parsed.raw_authority,
+        endpoint: SshEndpoint {
+            host,
+            username,
+            port,
+            explicit_port,
+        },
+        remote_path: parsed.remote_path,
+        home_relative: parsed.home_relative,
+    })
+}

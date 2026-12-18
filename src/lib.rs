@@ -1,0 +1,107 @@
+//! `oms-tool-ssh` — Hardened SSH session registry, `~/.ssh/config` parser, mandatory
+//! `known_hosts` SHA-256 host-key verifier, port-forwarding manager (`-L`/`-R`/`-D`),
+//! `ssh://` internal URI resolver, remote command executor, and standalone Protobuf stdio
+//! RPC server for OMS v2 (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, R13, R19, B5, Phase 3).
+//!
+//! # Security Guarantees
+//! - `#![forbid(unsafe_code)]`
+//! - **Zero Option-Injection / Command-Injection**: strictly rejects any `host`, `user`,
+//!   `name`, or config value starting with `-` (blocking `-oProxyCommand=...`,
+//!   `-oLocalCommand=...`), containing whitespace/control chars/shell metacharacters, or
+//!   declaring `ProxyCommand`/`LocalCommand` in untrusted project SSH configs; confined
+//!   OpenSSH commands always enforce `-oBatchMode=yes`, `-oStrictHostKeyChecking=yes`,
+//!   `-oProxyCommand=none`, `-oPermitLocalCommand=no`, clean env, and `--` end-of-options.
+//! - **Opaque `SecretHandleId` Credentials (`R19`)**: rejects raw passwords and raw private
+//!   keys fail-closed without echoing; custom `Debug` and tool outputs redact even opaque
+//!   `SecretHandleId` strings.
+//! - **Mandatory Host-Key Pinning (MITM Fail-Closed)**: verifies Ed25519/ECDSA/RSA SHA-256
+//!   host-key fingerprints against `known_hosts` before completing `connect`, `forward`, or
+//!   `exec` (`UnknownHostKey` / `HostKeyMismatch` / `RevokedHostKey` fail closed; zero TOFU).
+//! - **Capability & Port-Forward Enforcement**: enforces `NetworkConnect` against resolved
+//!   `(hostname, port)` and blocks non-loopback binds (`0.0.0.0`) and privileged ports `< 1024`
+//!   unless explicitly granted.
+
+#![forbid(unsafe_code)]
+
+pub mod known_hosts;
+pub mod security;
+pub mod ssh_config;
+pub mod tool;
+pub mod transport;
+pub mod types;
+pub mod uri;
+
+pub use known_hosts::{
+    compute_openssh_sha256_fingerprint, KnownHostsStore, PresentedHostKey, VerifiedHostKey,
+    SUPPORTED_HOST_KEY_ALGORITHMS,
+};
+pub use oms_sdk::Tool as ToolExecutor;
+pub use security::{
+    enforce_port_forward_policy, is_loopback_host, parse_port_forward_str,
+    parse_port_forward_structured, parse_ssh_destination, validate_no_control_chars,
+    validate_session_name, validate_ssh_host, validate_ssh_user,
+    verify_network_connect_capability, verify_secret_use_capability, ParsedDestination,
+    PortForwardPolicy, StructuredForwardInput,
+};
+pub use ssh_config::{
+    derive_opaque_identity_handle, ConfigTrustLevel, ResolvedHostConfig, SshConfigFile,
+};
+pub use tool::{SshTool, SshToolConfig};
+pub use transport::{
+    BuiltOpenSshCommand, ConfinedOpenSshTransport, MockSshTransport, OpenSshCommandBuilder,
+    OpenSshExecutionMode, RecordedSshExec, SshTransport,
+};
+pub use types::{
+    describe_host_info, describe_session, AuthMethod, SshEndpoint, SshError, SshExecOutcome,
+    SshForwardType, SshHostInfo, SshOp, SshPortForward, SshSessionInfo, DEFAULT_EXEC_TIMEOUT_MS,
+    DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_SSH_PORT, MAX_EXEC_TIMEOUT_MS, MAX_OUTPUT_BYTES_CAP,
+    MAX_SESSION_NAME_LEN, OPENSSH_CLIENT_HANDLE, SSH_TOOL_ID,
+};
+pub use uri::{parse_ssh_uri, resolve_ssh_uri, ParsedSshUri, ResolvedSshLocation};
+
+use oms_contracts::{ConnectionEpoch, ContractSlot, TrustClass};
+use oms_sdk::{default_handshake_info, RpcToolServer, SdkError};
+use oms_wire::proto::HandshakeInfo;
+use oms_wire::WireLimits;
+use std::sync::Arc;
+
+/// Canonical OMS module identifier advertised in `oms-module.toml` and RPC `Hello`.
+pub const MODULE_ID: &str = "oms/tool-ssh";
+
+/// Canonical OMS publisher identifier advertised in `oms-module.toml`.
+pub const PUBLISHER_ID: &str = "oms-dev";
+
+/// Semantic package version of `oms-tool-ssh`.
+pub const MODULE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Embedded `oms-module.toml` manifest for this tool module.
+pub fn module_manifest_toml() -> &'static str {
+    include_str!("../oms-module.toml")
+}
+
+/// Build the RPC [`HandshakeInfo`] advertised by `oms-tool-ssh`.
+pub fn handshake_info(limits: &WireLimits) -> HandshakeInfo {
+    default_handshake_info(
+        MODULE_ID,
+        MODULE_VERSION,
+        TrustClass::ConfinedNative,
+        &[ContractSlot::Tool],
+        limits,
+    )
+}
+
+/// Build a ready-to-serve [`RpcToolServer`] hosting [`SshTool`] for `config`.
+pub fn build_rpc_server(config: SshToolConfig) -> RpcToolServer {
+    let limits = WireLimits::default();
+    RpcToolServer::new(handshake_info(&limits))
+        .with_limits(limits)
+        .with_tool(Arc::new(SshTool::new(config)))
+}
+
+/// Serve [`SshTool`] over confined Protobuf stdio RPC for `connection_epoch`.
+pub async fn serve_tool_stdio(
+    config: SshToolConfig,
+    connection_epoch: ConnectionEpoch,
+) -> Result<(), SdkError> {
+    build_rpc_server(config).serve_stdio(connection_epoch).await
+}

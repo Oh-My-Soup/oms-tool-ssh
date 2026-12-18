@@ -1,0 +1,969 @@
+//! Integration and security tests for `oms-tool-ssh`
+//! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, R13, R19, B5, Phase 3).
+
+#![forbid(unsafe_code)]
+
+use async_trait::async_trait;
+use oms_contracts::{
+    BranchId, CapabilitySpec, ConnectionEpoch, ContentBlock, ContractSlot, LogicalCallId,
+    ModuleId, ModuleManifest, ModuleTransport, MountMode, NetworkProtocol, PublisherId,
+    RedirectPolicy, SecretHandleId, SessionId, SpeculationClass, ToolInvocation, TrustClass,
+    TurnId,
+};
+use oms_sdk::{
+    default_handshake_info, CancelSignal, HostCapProxy, HostFsListRequest, HostFsListResponse,
+    HostFsReadRequest, HostFsReadResponse, ProgressReporter, RpcToolClient, SdkError, Tool,
+    ToolExecutionContext,
+};
+use oms_tool_ssh::{
+    describe_host_info, module_manifest_toml, parse_ssh_uri, resolve_ssh_uri, AuthMethod,
+    ConfigTrustLevel, KnownHostsStore, MockSshTransport, OpenSshCommandBuilder, PresentedHostKey,
+    SshConfigFile, SshEndpoint, SshExecOutcome, SshHostInfo, SshTool, SshToolConfig, MODULE_ID,
+    SSH_TOOL_ID,
+};
+use oms_wire::{WireDeadlines, WireLimits};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+struct NoopHostProxy;
+
+#[async_trait]
+impl HostCapProxy for NoopHostProxy {
+    async fn fs_read(&self, _req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
+        Err(SdkError::CapabilityDenied("unused in ssh test".into()))
+    }
+
+    async fn fs_list(&self, _req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
+        Err(SdkError::CapabilityDenied("unused in ssh test".into()))
+    }
+}
+
+fn tcp_cap(host: &str, port: u16) -> CapabilitySpec {
+    CapabilitySpec::NetworkConnect {
+        origin: format!("tcp://{host}:{port}"),
+        protocol: NetworkProtocol::Tcp,
+        redirect_policy: RedirectPolicy::DenyAll,
+    }
+}
+
+fn make_invocation_with_caps(
+    call_id: u64,
+    args: serde_json::Value,
+    caps: Vec<CapabilitySpec>,
+) -> ToolInvocation {
+    ToolInvocation {
+        logical_call_id: LogicalCallId::new(call_id),
+        tool_id: SSH_TOOL_ID.to_owned(),
+        arguments_json: args,
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        turn_id: TurnId::initial(),
+        binding: None,
+        granted_capabilities: caps,
+    }
+}
+
+fn make_ctx(call_id: u64) -> ToolExecutionContext {
+    ToolExecutionContext {
+        host_caps: Arc::new(NoopHostProxy),
+        progress: ProgressReporter::noop(LogicalCallId::new(call_id)),
+        cancel: CancelSignal::never(),
+    }
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+#[test]
+fn manifest_descriptor_and_openssh_command_builder_hardening() {
+    let manifest = ModuleManifest::from_toml_str(module_manifest_toml())
+        .expect("oms-module.toml must parse and validate");
+    assert_eq!(manifest.module_id, ModuleId::new(MODULE_ID).unwrap());
+    assert_eq!(manifest.publisher_id, PublisherId::new("oms-dev").unwrap());
+    assert_eq!(manifest.trust_class, TrustClass::ConfinedNative);
+    assert_eq!(manifest.transport, ModuleTransport::NativeRpcStdio);
+    assert_eq!(manifest.interfaces.len(), 1);
+    assert_eq!(manifest.interfaces[0].slot, ContractSlot::Tool);
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tool = SshTool::new(SshToolConfig::new(tmp.path()));
+    let desc = tool.descriptor();
+    assert_eq!(desc.tool_id, SSH_TOOL_ID);
+    assert_eq!(desc.mount_mode, MountMode::LazyXdev);
+    assert_eq!(desc.speculation_class, SpeculationClass::None);
+
+    // Verify hardened OpenSSH CLI argument builder guarantees `--`, StrictHostKeyChecking=yes,
+    // BatchMode=yes, ProxyCommand=none, PermitLocalCommand=no, and clean env.
+    let kh_path = tmp.path().join("known_hosts");
+    let builder = OpenSshCommandBuilder::new("/usr/bin/ssh", &kh_path);
+    let endpoint = SshEndpoint {
+        host: "prod.example.com".to_owned(),
+        username: Some("deploy".to_owned()),
+        port: 2222,
+        explicit_port: true,
+    };
+    let handle = SecretHandleId::new("sec_ed25519_key").unwrap();
+    let built = builder
+        .build(
+            &endpoint,
+            &AuthMethod::KeyHandle(handle),
+            &[],
+            None,
+            Some("uname -a"),
+        )
+        .expect("valid OpenSSH command must build");
+
+    assert!(built.args.contains(&"-oBatchMode=yes".to_owned()));
+    assert!(built.args.contains(&"-oStrictHostKeyChecking=yes".to_owned()));
+    assert!(built.args.contains(&"-oProxyCommand=none".to_owned()));
+    assert!(built.args.contains(&"-oPermitLocalCommand=no".to_owned()));
+    assert!(built.args.contains(&"-oForwardAgent=no".to_owned()));
+
+    let dashdash_pos = built
+        .args
+        .iter()
+        .position(|a| a == "--")
+        .expect("guaranteed `--` end-of-options marker must be present");
+    assert_eq!(built.args[dashdash_pos + 1], "prod.example.com");
+    assert_eq!(built.args[dashdash_pos + 2], "uname -a");
+    assert!(
+        !built.clean_env.iter().any(|(k, _)| k == "SSH_AUTH_SOCK"),
+        "SSH_AUTH_SOCK must not be exposed when KeyHandle auth is active"
+    );
+
+    // Defense-in-depth: even at the builder boundary, a leading `-` host fails closed!
+    let evil_ep = SshEndpoint {
+        host: "-oProxyCommand=sh".to_owned(),
+        username: None,
+        port: 22,
+        explicit_port: false,
+    };
+    assert!(builder
+        .build(&evil_ep, &AuthMethod::Agent, &[], None, None)
+        .is_err());
+}
+
+#[tokio::test]
+async fn connect_describe_linux_and_windows_compat_port_forwards_ssh_uri_exec_and_disconnect() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let prod_key = PresentedHostKey::ed25519_from_raw_32([0x11; 32]);
+    let win_key = PresentedHostKey::ed25519_from_raw_32([0x22; 32]);
+
+    let kh_text = format!(
+        "{}\n{}\n",
+        prod_key.to_known_hosts_line("prod.example.com", 22),
+        win_key.to_known_hosts_line("win.example.com", 2222)
+    );
+    let kh_store = KnownHostsStore::parse_known_hosts(&kh_text).expect("parse known_hosts");
+
+    let mock_transport = MockSshTransport::new();
+    mock_transport.register_host(
+        "prod.example.com",
+        22,
+        prod_key,
+        SshHostInfo::linux_bash(),
+    );
+    mock_transport.set_command_response(
+        "prod.example.com",
+        22,
+        "cd -- '/var/log' && tail -n 1 app.log",
+        SshExecOutcome {
+            exit_code: Some(0),
+            stdout: "2026-12-18 INFO service healthy\n".to_owned(),
+            stderr: String::new(),
+            timed_out: false,
+            truncated: false,
+        },
+    );
+    mock_transport.register_host(
+        "win.example.com",
+        2222,
+        win_key,
+        SshHostInfo::windows_compat_bash(),
+    );
+
+    assert_eq!(
+        describe_host_info(Some(&SshHostInfo::linux_bash())),
+        "linux/bash"
+    );
+    assert_eq!(
+        describe_host_info(Some(&SshHostInfo::windows_compat_bash())),
+        "windows/bash (compat)"
+    );
+    assert_eq!(
+        describe_host_info(Some(&SshHostInfo::windows_cmd())),
+        "windows/cmd"
+    );
+    assert_eq!(describe_host_info(None), "probing");
+
+    let tool = SshTool::new(
+        SshToolConfig::new(tmp.path())
+            .with_known_hosts(kh_store)
+            .with_transport(Arc::new(mock_transport.clone())),
+    );
+    let caps = vec![
+        tcp_cap("prod.example.com", 22),
+        tcp_cap("win.example.com", 2222),
+    ];
+
+    // 1. Connect Linux session (`prod-box`) and Windows compat session (`win-box`)
+    let conn_linux = tool
+        .execute(
+            make_invocation_with_caps(
+                1,
+                serde_json::json!({
+                    "op": "connect",
+                    "host": "deploy@prod.example.com",
+                    "name": "prod-box",
+                    "key_handle": "sec_prod_key_handle"
+                }),
+                caps.clone(),
+            ),
+            make_ctx(1),
+        )
+        .await
+        .expect("connect prod-box must succeed");
+    let ContentBlock::Text { text: linux_txt } = &conn_linux.content_blocks[0] else {
+        panic!("expected text block");
+    };
+    assert!(
+        linux_txt.contains("prod-box → deploy@prod.example.com · key auth · linux/bash · open session"),
+        "unexpected connect text: {linux_txt}"
+    );
+
+    let conn_win = tool
+        .execute(
+            make_invocation_with_caps(
+                2,
+                serde_json::json!({
+                    "op": "connect",
+                    "host": "admin@win.example.com:2222",
+                    "name": "win-box",
+                    "compat": true
+                }),
+                caps.clone(),
+            ),
+            make_ctx(2),
+        )
+        .await
+        .expect("connect win-box must succeed");
+    let ContentBlock::Text { text: win_txt } = &conn_win.content_blocks[0] else {
+        panic!("expected text block");
+    };
+    assert!(
+        win_txt.contains("win-box → admin@win.example.com:2222 · agent auth · windows/bash (compat) · open session"),
+        "unexpected windows connect text: {win_txt}"
+    );
+
+    // 2. Add -L, -R, and -D port forwards on `prod-box`
+    let fwd_out = tool
+        .execute(
+            make_invocation_with_caps(
+                3,
+                serde_json::json!({
+                    "op": "forward",
+                    "name": "prod-box",
+                    "forward": [
+                        "L:8080:127.0.0.1:80",
+                        "R:9000:localhost:3000",
+                        "D:1080"
+                    ]
+                }),
+                caps.clone(),
+            ),
+            make_ctx(3),
+        )
+        .await
+        .expect("adding -L/-R/-D port forwards must succeed");
+    assert_eq!(
+        fwd_out.details_json["sessions"][0]["forwards"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        mock_transport.active_forwards("prod.example.com", 22).len(),
+        3
+    );
+
+    // 3. Parse and resolve `ssh://prod-box/var/log/app.log`
+    let parsed_uri = parse_ssh_uri("ssh://prod-box/var/log/app.log").expect("parse ssh:// URI");
+    assert_eq!(parsed_uri.host_or_session, "prod-box");
+    assert_eq!(parsed_uri.remote_path, "/var/log/app.log");
+    assert!(!parsed_uri.home_relative);
+
+    let resolved_loc =
+        resolve_ssh_uri("ssh://prod-box/var/log/app.log", &tool.open_session_endpoints(), None)
+            .expect("resolve ssh:// URI against open session");
+    assert_eq!(resolved_loc.session_name, "prod-box");
+    assert_eq!(resolved_loc.endpoint.host, "prod.example.com");
+    assert_eq!(resolved_loc.endpoint.username.as_deref(), Some("deploy"));
+    assert_eq!(resolved_loc.remote_path, "/var/log/app.log");
+
+    // 4. Execute remote command via `op = "exec"` using `ssh://prod-box/var/log` working URI
+    let exec_out = tool
+        .execute(
+            make_invocation_with_caps(
+                4,
+                serde_json::json!({
+                    "op": "exec",
+                    "uri": "ssh://prod-box/var/log",
+                    "command": "tail -n 1 app.log"
+                }),
+                caps.clone(),
+            ),
+            make_ctx(4),
+        )
+        .await
+        .expect("exec over SSH transport must succeed");
+    assert!(!exec_out.is_error);
+    assert_eq!(
+        exec_out.details_json["stdout"],
+        "2026-12-18 INFO service healthy\n"
+    );
+
+    // 5. Remove `-D 1080` port forward, then unforward remaining tunnels
+    let unforward_one = tool
+        .execute(
+            make_invocation_with_caps(
+                5,
+                serde_json::json!({
+                    "op": "unforward",
+                    "name": "prod-box",
+                    "forward": "D:1080"
+                }),
+                caps.clone(),
+            ),
+            make_ctx(5),
+        )
+        .await
+        .expect("unforward D:1080 must succeed");
+    assert_eq!(unforward_one.details_json["removed"], 1);
+    assert_eq!(
+        mock_transport.active_forwards("prod.example.com", 22).len(),
+        2
+    );
+
+    let unforward_rest = tool
+        .execute(
+            make_invocation_with_caps(
+                6,
+                serde_json::json!({
+                    "op": "unforward",
+                    "name": "prod-box"
+                }),
+                caps.clone(),
+            ),
+            make_ctx(6),
+        )
+        .await
+        .expect("unforward all must succeed");
+    assert_eq!(unforward_rest.details_json["removed"], 2);
+    assert!(mock_transport
+        .active_forwards("prod.example.com", 22)
+        .is_empty());
+
+    // 6. Disconnect `prod-box` and verify subsequent exec returns NotFound
+    let disc = tool
+        .execute(
+            make_invocation_with_caps(
+                7,
+                serde_json::json!({
+                    "op": "disconnect",
+                    "name": "prod-box"
+                }),
+                caps.clone(),
+            ),
+            make_ctx(7),
+        )
+        .await
+        .expect("disconnect prod-box must succeed");
+    assert_eq!(disc.details_json["sessions"].as_array().unwrap().len(), 0);
+
+    let post_disc_err = tool
+        .execute(
+            make_invocation_with_caps(
+                8,
+                serde_json::json!({
+                    "op": "exec",
+                    "name": "prod-box",
+                    "command": "whoami"
+                }),
+                caps,
+            ),
+            make_ctx(8),
+        )
+        .await
+        .expect_err("exec after disconnect must fail");
+    assert!(matches!(post_disc_err, SdkError::NotFound(_)));
+}
+
+#[tokio::test]
+async fn option_injection_and_untrusted_ssh_config_proxycommand_rejected_fail_closed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tool = SshTool::new(SshToolConfig::new(tmp.path()));
+    let wildcard_caps = vec![CapabilitySpec::NetworkConnect {
+        origin: "tcp://*:*".to_owned(),
+        protocol: NetworkProtocol::Tcp,
+        redirect_policy: RedirectPolicy::DenyAll,
+    }];
+
+    // 1. Host / User / Name option-injection attacks (`-oProxyCommand=sh`, `-oLocalCommand=...`, metacharacters)
+    let hostile_connects = [
+        serde_json::json!({ "op": "connect", "host": "-oProxyCommand=sh" }),
+        serde_json::json!({ "op": "connect", "host": " -oProxyCommand=sh" }),
+        serde_json::json!({ "op": "connect", "host": "-oLocalCommand=id" }),
+        serde_json::json!({ "op": "connect", "host": "prod.example.com", "user": "-oProxyCommand=sh" }),
+        serde_json::json!({ "op": "connect", "host": "-oProxyCommand=sh@prod.example.com" }),
+        serde_json::json!({ "op": "connect", "host": "prod.example.com", "name": "-oProxyCommand=sh" }),
+        serde_json::json!({ "op": "connect", "host": "prod.example.com;id" }),
+        serde_json::json!({ "op": "connect", "host": "prod.example.com$(whoami)" }),
+        serde_json::json!({ "op": "connect", "host": "prod.example.com\x1b[31m" }),
+    ];
+
+    for (idx, payload) in hostile_connects.iter().enumerate() {
+        let err = tool
+            .execute(
+                make_invocation_with_caps(20 + idx as u64, payload.clone(), wildcard_caps.clone()),
+                make_ctx(20 + idx as u64),
+            )
+            .await
+            .expect_err(&format!("option injection must fail closed: {payload}"));
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "expected CapabilityDenied for {payload}, got {err:?}"
+        );
+    }
+
+    // 2. `ssh://-oProxyCommand=sh/etc/passwd` rejected fail-closed
+    assert!(parse_ssh_uri("ssh://-oProxyCommand=sh/etc/passwd").is_err());
+
+    // 3. Untrusted project ssh_config containing ProxyCommand / LocalCommand / option-injected HostName -> fail-closed!
+    for bad_cfg in [
+        "Host evil\n  HostName 10.0.0.1\n  ProxyCommand sh -c 'cat /etc/shadow'",
+        "Host evil\n  HostName 10.0.0.1\n  LocalCommand touch /tmp/pwn",
+        "Host evil\n  HostName 10.0.0.1\n  PermitLocalCommand yes",
+        "Host evil\n  HostName -oProxyCommand=sh",
+        "Host evil\n  User -oProxyCommand=sh",
+    ] {
+        assert!(
+            SshConfigFile::parse(bad_cfg, ConfigTrustLevel::UntrustedProject).is_err(),
+            "dangerous ssh_config must be rejected: {bad_cfg}"
+        );
+    }
+
+    // 4. Valid ssh_config parses cleanly and maps IdentityFile to a redacted opaque SecretHandleId
+    let good_cfg = SshConfigFile::parse(
+        "
+        Host bastion
+            HostName 10.20.30.40
+            User secops
+            Port 2200
+            IdentityFile ~/.ssh/id_ed25519_bastion
+            LocalForward 18080 127.0.0.1:8080
+        ",
+        ConfigTrustLevel::UntrustedProject,
+    )
+    .expect("clean ssh_config must parse");
+    let resolved = good_cfg.resolve("bastion");
+    assert_eq!(resolved.hostname.as_deref(), Some("10.20.30.40"));
+    assert_eq!(resolved.user.as_deref(), Some("secops"));
+    assert_eq!(resolved.port, Some(2200));
+    assert!(resolved.identity_key_handle.is_some());
+    assert_eq!(resolved.forwards.len(), 1);
+    let dbg_str = format!("{resolved:?}");
+    assert!(
+        !dbg_str.contains("id_ed25519_bastion") && dbg_str.contains("[REDACTED]"),
+        "ResolvedHostConfig Debug must redact secret handle: {dbg_str}"
+    );
+}
+
+#[tokio::test]
+async fn host_key_mitm_mismatch_unknown_and_revoked_keys_rejected_fail_closed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let legitimate_key = PresentedHostKey::ed25519_from_raw_32([0x44; 32]);
+    let mitm_attacker_key = PresentedHostKey::ed25519_from_raw_32([0x99; 32]);
+    let revoked_key = PresentedHostKey::ed25519_from_raw_32([0x77; 32]);
+
+    let kh_text = format!(
+        "{}\n@revoked {}\n",
+        legitimate_key.to_known_hosts_line("secure.example.com", 22),
+        revoked_key.to_known_hosts_line("revoked.example.com", 22),
+    );
+    let kh_store = KnownHostsStore::parse_known_hosts(&kh_text).unwrap();
+
+    let mock = MockSshTransport::new();
+    // Host 1: unpinned host (TOFU disabled -> UnknownHostKey)
+    mock.register_host(
+        "unknown.example.com",
+        22,
+        legitimate_key.clone(),
+        SshHostInfo::linux_bash(),
+    );
+    // Host 2: MITM wrong key on initial connect
+    mock.register_host(
+        "secure.example.com",
+        22,
+        mitm_attacker_key.clone(),
+        SshHostInfo::linux_bash(),
+    );
+    // Host 3: @revoked key
+    mock.register_host(
+        "revoked.example.com",
+        22,
+        revoked_key,
+        SshHostInfo::linux_bash(),
+    );
+
+    let caps = vec![
+        tcp_cap("unknown.example.com", 22),
+        tcp_cap("secure.example.com", 22),
+        tcp_cap("revoked.example.com", 22),
+    ];
+
+    let tool = SshTool::new(
+        SshToolConfig::new(tmp.path())
+            .with_known_hosts(kh_store)
+            .with_transport(Arc::new(mock.clone())),
+    );
+
+    // 1. Unknown host fails closed (`UnknownHostKey`)
+    let unknown_err = tool
+        .execute(
+            make_invocation_with_caps(
+                40,
+                serde_json::json!({ "op": "connect", "host": "unknown.example.com" }),
+                caps.clone(),
+            ),
+            make_ctx(40),
+        )
+        .await
+        .expect_err("unpinned host must fail closed (zero TOFU)");
+    match &unknown_err {
+        SdkError::CapabilityDenied(msg) => assert!(msg.contains("UnknownHostKey"), "{msg}"),
+        other => panic!("expected CapabilityDenied(UnknownHostKey), got {other:?}"),
+    }
+
+    // 2. MITM fingerprint mismatch on connect fails closed (`HostKeyMismatch`)
+    let mitm_err = tool
+        .execute(
+            make_invocation_with_caps(
+                41,
+                serde_json::json!({ "op": "connect", "host": "secure.example.com" }),
+                caps.clone(),
+            ),
+            make_ctx(41),
+        )
+        .await
+        .expect_err("MITM host key mismatch must fail closed");
+    match &mitm_err {
+        SdkError::CapabilityDenied(msg) => assert!(msg.contains("HostKeyMismatch"), "{msg}"),
+        other => panic!("expected CapabilityDenied(HostKeyMismatch), got {other:?}"),
+    }
+
+    // 3. @revoked host key fails closed (`RevokedHostKey`)
+    let rev_err = tool
+        .execute(
+            make_invocation_with_caps(
+                42,
+                serde_json::json!({ "op": "connect", "host": "revoked.example.com" }),
+                caps.clone(),
+            ),
+            make_ctx(42),
+        )
+        .await
+        .expect_err("@revoked host key must fail closed");
+    match &rev_err {
+        SdkError::CapabilityDenied(msg) => assert!(msg.contains("RevokedHostKey"), "{msg}"),
+        other => panic!("expected CapabilityDenied(RevokedHostKey), got {other:?}"),
+    }
+
+    // 4. Restore legitimate key -> connect succeeds; then simulate mid-session MITM key swap -> exec fails closed!
+    mock.rotate_host_key("secure.example.com", 22, legitimate_key);
+    tool.execute(
+        make_invocation_with_caps(
+            43,
+            serde_json::json!({
+                "op": "connect",
+                "host": "secure.example.com",
+                "name": "sec-sess"
+            }),
+            caps.clone(),
+        ),
+        make_ctx(43),
+    )
+    .await
+    .expect("connect with verified pinned host key must succeed");
+
+    // Attacker intercepts connection mid-session!
+    mock.rotate_host_key("secure.example.com", 22, mitm_attacker_key);
+    let mid_mitm_err = tool
+        .execute(
+            make_invocation_with_caps(
+                44,
+                serde_json::json!({
+                    "op": "exec",
+                    "name": "sec-sess",
+                    "command": "id"
+                }),
+                caps,
+            ),
+            make_ctx(44),
+        )
+        .await
+        .expect_err("mid-session MITM host key swap must fail closed before exec");
+    match &mid_mitm_err {
+        SdkError::CapabilityDenied(msg) => assert!(msg.contains("HostKeyMismatch"), "{msg}"),
+        other => panic!("expected CapabilityDenied(HostKeyMismatch), got {other:?}"),
+    }
+    assert!(
+        mock.executed_commands().is_empty(),
+        "no command may execute when host-key verification fails"
+    );
+}
+
+#[tokio::test]
+async fn capability_and_port_forward_policy_rejects_non_loopback_privileged_ports_and_ungranted_hosts()
+{
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let host_key = PresentedHostKey::ed25519_from_raw_32([0x55; 32]);
+    let mut kh = KnownHostsStore::new();
+    kh.pin_host_key("bastion.example.com", 22, &host_key);
+
+    let mock = MockSshTransport::new();
+    mock.register_host(
+        "bastion.example.com",
+        22,
+        host_key,
+        SshHostInfo::linux_bash(),
+    );
+
+    let tool = SshTool::new(
+        SshToolConfig::new(tmp.path())
+            .with_known_hosts(kh)
+            .with_transport(Arc::new(mock)),
+    );
+
+    // 1. Connect without NetworkConnect grant -> rejected fail-closed!
+    let ungranted_err = tool
+        .execute(
+            make_invocation_with_caps(
+                50,
+                serde_json::json!({
+                    "op": "connect",
+                    "host": "bastion.example.com",
+                    "name": "bastion"
+                }),
+                Vec::new(), // zero NetworkConnect capabilities granted!
+            ),
+            make_ctx(50),
+        )
+        .await
+        .expect_err("connect without NetworkConnect grant must fail closed");
+    assert!(matches!(ungranted_err, SdkError::CapabilityDenied(_)));
+
+    // 2. Connect WITH NetworkConnect grant for bastion.example.com:22
+    let bastion_caps = vec![tcp_cap("bastion.example.com", 22)];
+    tool.execute(
+        make_invocation_with_caps(
+            51,
+            serde_json::json!({
+                "op": "connect",
+                "host": "bastion.example.com",
+                "name": "bastion"
+            }),
+            bastion_caps.clone(),
+        ),
+        make_ctx(51),
+    )
+    .await
+    .expect("authorized connect must succeed");
+
+    // 3. Non-loopback binds (`0.0.0.0:8080:127.0.0.1:80`, `[::]:8080:127.0.0.1:80`),
+    //    privileged ports `< 1024` (`127.0.0.1:80:127.0.0.1:8080`, `D:80`, `R:443:127.0.0.1:8443`),
+    //    and ungranted third-party forward target (`8080:ungranted-db.internal:5432`) all fail closed!
+    for bad_fwd in [
+        "0.0.0.0:8080:127.0.0.1:80",
+        "[::]:8080:127.0.0.1:80",
+        "192.168.1.50:8080:127.0.0.1:80",
+        "127.0.0.1:80:127.0.0.1:8080",
+        "D:80",
+        "R:443:127.0.0.1:8443",
+        "8080:ungranted-db.internal:5432",
+    ] {
+        let err = tool
+            .execute(
+                make_invocation_with_caps(
+                    55,
+                    serde_json::json!({
+                        "op": "forward",
+                        "name": "bastion",
+                        "forward": bad_fwd
+                    }),
+                    bastion_caps.clone(),
+                ),
+                make_ctx(55),
+            )
+            .await
+            .expect_err(&format!("unauthorized port forward `{bad_fwd}` must fail closed"));
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "expected CapabilityDenied for `{bad_fwd}`, got {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn opaque_secret_handle_never_leaks_in_debug_or_tool_output_and_raw_secrets_rejected() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let host_key = PresentedHostKey::ed25519_from_raw_32([0x66; 32]);
+    let mut kh = KnownHostsStore::new();
+    kh.pin_host_key("vault.example.com", 22, &host_key);
+
+    let mock = MockSshTransport::new();
+    mock.register_host("vault.example.com", 22, host_key, SshHostInfo::linux_bash());
+
+    let tool = SshTool::new(
+        SshToolConfig::new(tmp.path())
+            .with_known_hosts(kh)
+            .with_transport(Arc::new(mock)),
+    );
+    let caps = vec![tcp_cap("vault.example.com", 22)];
+
+    // 1. Raw password / raw private key / PEM inside key_handle / URL password all fail closed WITHOUT echoing!
+    let raw_pw = "TOP_SECRET_PASSWORD_DO_NOT_ECHO_9911";
+    let pw_err = tool
+        .execute(
+            make_invocation_with_caps(
+                60,
+                serde_json::json!({
+                    "op": "connect",
+                    "host": "vault.example.com",
+                    "password": raw_pw
+                }),
+                caps.clone(),
+            ),
+            make_ctx(60),
+        )
+        .await
+        .expect_err("raw password must be rejected");
+    assert!(matches!(pw_err, SdkError::CapabilityDenied(_)));
+    assert!(
+        !pw_err.to_string().contains(raw_pw),
+        "error message must NEVER echo rejected raw password"
+    );
+
+    let raw_pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU=\n-----END OPENSSH PRIVATE KEY-----";
+    let pem_err = tool
+        .execute(
+            make_invocation_with_caps(
+                61,
+                serde_json::json!({
+                    "op": "connect",
+                    "host": "vault.example.com",
+                    "key_handle": raw_pem
+                }),
+                caps.clone(),
+            ),
+            make_ctx(61),
+        )
+        .await
+        .expect_err("PEM material inside key_handle must be rejected");
+    assert!(matches!(pem_err, SdkError::CapabilityDenied(_)));
+    assert!(!pem_err.to_string().contains("b3BlbnNzaC1rZXktdjE"));
+
+    assert!(parse_ssh_uri("ssh://admin:leakedpass@vault.example.com/etc/hosts").is_err());
+
+    // 2. Verify opaque `SecretHandleId` never leaks in `Debug` or `ToolOutput`!
+    let sensitive_handle_id = "sec_handle_opaque_vault_token_778899";
+    let auth_obj = AuthMethod::KeyHandle(SecretHandleId::new(sensitive_handle_id).unwrap());
+    let auth_dbg = format!("{auth_obj:?}");
+    assert_eq!(auth_dbg, "AuthMethod::KeyHandle([REDACTED])");
+    assert!(!auth_dbg.contains(sensitive_handle_id));
+
+    let pw_auth_obj = AuthMethod::PasswordHandle(SecretHandleId::new(sensitive_handle_id).unwrap());
+    assert_eq!(
+        format!("{pw_auth_obj:?}"),
+        "AuthMethod::PasswordHandle([REDACTED])"
+    );
+
+    let conn_out = tool
+        .execute(
+            make_invocation_with_caps(
+                62,
+                serde_json::json!({
+                    "op": "connect",
+                    "host": "vault.example.com",
+                    "name": "vault-box",
+                    "key_handle": sensitive_handle_id
+                }),
+                caps.clone(),
+            ),
+            make_ctx(62),
+        )
+        .await
+        .expect("connect with opaque SecretHandleId must succeed");
+
+    let list_out = tool
+        .execute(
+            make_invocation_with_caps(63, serde_json::json!({ "op": "list" }), caps.clone()),
+            make_ctx(63),
+        )
+        .await
+        .unwrap();
+
+    let exec_out = tool
+        .execute(
+            make_invocation_with_caps(
+                64,
+                serde_json::json!({
+                    "op": "exec",
+                    "name": "vault-box",
+                    "command": "echo ok"
+                }),
+                caps,
+            ),
+            make_ctx(64),
+        )
+        .await
+        .unwrap();
+
+    for serialized in [
+        format!("{tool:?}"),
+        serde_json::to_string(&conn_out).unwrap(),
+        serde_json::to_string(&list_out).unwrap(),
+        serde_json::to_string(&exec_out).unwrap(),
+    ] {
+        assert!(
+            !serialized.contains(sensitive_handle_id),
+            "opaque SecretHandleId leaked in output or Debug: {serialized}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn confined_protobuf_stdio_rpc_server_roundtrip() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let kh_path = tmp.path().join("known_hosts");
+    let cfg_path = tmp.path().join("ssh_config");
+
+    let pinned_key = PresentedHostKey::ed25519_from_raw_32([0x33; 32]);
+    std::fs::write(
+        &kh_path,
+        format!("{}\n", pinned_key.to_known_hosts_line("10.10.0.5", 2222)),
+    )
+    .unwrap();
+    std::fs::write(
+        &cfg_path,
+        "Host staging-box\n  HostName 10.10.0.5\n  User ops\n  Port 2222\n  IdentityFile ~/.ssh/id_staging\n",
+    )
+    .unwrap();
+
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_oms-tool-ssh"));
+    let mut child = tokio::process::Command::new(&bin)
+        .arg("--connection-epoch")
+        .arg("9")
+        .arg("--workspace-dir")
+        .arg(tmp.path())
+        .arg("--known-hosts")
+        .arg(&kh_path)
+        .arg("--ssh-config")
+        .arg(&cfg_path)
+        .arg("--confined")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn oms-tool-ssh RPC binary");
+
+    let limits = WireLimits::default();
+    let host_info = default_handshake_info(
+        "oms-ssh-test-host",
+        "0.1.0",
+        TrustClass::TrustedStatic,
+        &[ContractSlot::Tool],
+        &limits,
+    );
+
+    let client = RpcToolClient::from_child(
+        &mut child,
+        ConnectionEpoch::new(9),
+        host_info,
+        Arc::new(NoopHostProxy),
+        limits,
+        WireDeadlines::default(),
+    )
+    .await
+    .expect("RpcToolClient handshake with oms-tool-ssh must succeed");
+
+    assert_eq!(client.peer_info().module_id, MODULE_ID);
+
+    let tools = client.list_tools().await.expect("list_tools must succeed");
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].tool_id, SSH_TOOL_ID);
+
+    // 1. Invoke `op = "list"` over Protobuf stdio RPC and verify configured ssh_config alias is surfaced cleanly
+    let list_out = client
+        .invoke_tool(make_invocation_with_caps(
+            100,
+            serde_json::json!({ "op": "list" }),
+            Vec::new(),
+        ))
+        .await
+        .expect("RPC list must succeed");
+    assert!(!list_out.is_error);
+    assert_eq!(list_out.details_json["sessions"][0]["name"], "staging-box");
+    assert_eq!(
+        list_out.details_json["sessions"][0]["address"],
+        "ops@10.10.0.5:2222"
+    );
+    assert_eq!(list_out.details_json["sessions"][0]["auth"], "key");
+    let list_str = serde_json::to_string(&list_out).unwrap();
+    assert!(
+        !list_str.contains("id_staging") && !list_str.contains("ssh-key-"),
+        "RPC list must not leak IdentityFile path or opaque handle id"
+    );
+
+    // 2. Verify `-oProxyCommand=sh` option-injection over Protobuf stdio RPC fails closed!
+    let inj_err = client
+        .invoke_tool(make_invocation_with_caps(
+            101,
+            serde_json::json!({
+                "op": "connect",
+                "host": "-oProxyCommand=sh"
+            }),
+            vec![tcp_cap("10.10.0.5", 2222)],
+        ))
+        .await
+        .expect_err("option injection over RPC must fail closed");
+    assert!(matches!(inj_err, SdkError::CapabilityDenied(_)));
+
+    // 3. Verify unpinned host fails closed over RPC (`UnknownHostKey`)!
+    let unpinned_err = client
+        .invoke_tool(make_invocation_with_caps(
+            102,
+            serde_json::json!({
+                "op": "connect",
+                "host": "unpinned.example.com"
+            }),
+            vec![tcp_cap("unpinned.example.com", 22)],
+        ))
+        .await
+        .expect_err("unpinned host over RPC must fail closed");
+    assert!(matches!(unpinned_err, SdkError::CapabilityDenied(_)));
+
+    client.shutdown();
+    drop(client);
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("oms-tool-ssh exits promptly")
+        .expect("wait child");
+    assert!(status.success(), "expected clean exit, got {status}");
+}

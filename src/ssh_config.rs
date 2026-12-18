@@ -1,0 +1,453 @@
+//! Pure-Rust `~/.ssh/config` parser and host alias resolver with strict option-injection
+//! defenses, dangerous-directive blocking (`ProxyCommand`, `LocalCommand`), and deterministic
+//! mapping of `IdentityFile` paths to opaque [`SecretHandleId`] handles (RFC-0001 v5 §4.3, R19, B5).
+
+use crate::security::{
+    parse_port_forward_str, parse_port_str, validate_no_control_chars, validate_ssh_host,
+    validate_ssh_user,
+};
+use crate::types::{SshError, SshForwardType, SshPortForward};
+use oms_contracts::SecretHandleId;
+use sha2::{Digest, Sha256};
+use std::fmt;
+
+/// Trust provenance of an OpenSSH configuration file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigTrustLevel {
+    /// Operator-owned `~/.ssh/config`: dangerous execution directives (`ProxyCommand`, `LocalCommand`)
+    /// are stripped/ignored and never executed.
+    TrustedUser,
+    /// Project-supplied or repository-scoped SSH config: any `ProxyCommand`, `LocalCommand`,
+    /// `PermitLocalCommand`, `KnownHostsCommand`, or `Match exec` directive fails closed immediately.
+    UntrustedProject,
+}
+
+/// Resolved effective SSH parameters for a queried host alias (OpenSSH first-match-wins semantics).
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct ResolvedHostConfig {
+    pub hostname: Option<String>,
+    pub user: Option<String>,
+    pub port: Option<u16>,
+    pub identity_key_handle: Option<SecretHandleId>,
+    pub forwards: Vec<SshPortForward>,
+}
+
+impl fmt::Debug for ResolvedHostConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedHostConfig")
+            .field("hostname", &self.hostname)
+            .field("user", &self.user)
+            .field("port", &self.port)
+            .field(
+                "identity_key_handle",
+                &self.identity_key_handle.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("forwards", &self.forwards)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
+struct SshConfigBlock {
+    patterns: Vec<String>,
+    hostname: Option<String>,
+    user: Option<String>,
+    port: Option<u16>,
+    identity_key_handle: Option<SecretHandleId>,
+    forwards: Vec<SshPortForward>,
+}
+
+/// Parsed OpenSSH configuration document.
+#[derive(Clone, Default)]
+pub struct SshConfigFile {
+    blocks: Vec<SshConfigBlock>,
+}
+
+impl fmt::Debug for SshConfigFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshConfigFile")
+            .field("block_count", &self.blocks.len())
+            .finish()
+    }
+}
+
+impl SshConfigFile {
+    /// Parse an OpenSSH `config` text under the given [`ConfigTrustLevel`].
+    pub fn parse(content: &str, trust: ConfigTrustLevel) -> Result<Self, SshError> {
+        let mut blocks: Vec<SshConfigBlock> = Vec::new();
+        // Top-level directives prior to the first `Host` block apply globally (`Host *`).
+        let mut current = SshConfigBlock {
+            patterns: vec!["*".to_owned()],
+            hostname: None,
+            user: None,
+            port: None,
+            identity_key_handle: None,
+            forwards: Vec::new(),
+        };
+        let mut current_has_directives = false;
+
+        for (line_idx, raw_line) in content.lines().enumerate() {
+            let line_no = line_idx + 1;
+            validate_no_control_chars(raw_line, &format!("ssh_config line {line_no}"))?;
+
+            let stripped = strip_config_comment(raw_line);
+            let trimmed = stripped.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            let (key_raw, val_raw) = split_directive(trimmed).ok_or_else(|| {
+                SshError::InvalidArgument(format!(
+                    "malformed ssh_config directive on line {line_no}"
+                ))
+            })?;
+            let key = key_raw.to_ascii_lowercase();
+            let val = unquote_config_value(val_raw.trim())?;
+
+            if val.is_empty() {
+                return Err(SshError::InvalidArgument(format!(
+                    "empty value for ssh_config directive `{key_raw}` on line {line_no}"
+                )));
+            }
+
+            // Block dangerous command-execution directives!
+            if matches!(
+                key.as_str(),
+                "proxycommand"
+                    | "localcommand"
+                    | "permitlocalcommand"
+                    | "knownhostscommand"
+                    | "proxyjump"
+            ) {
+                match trust {
+                    ConfigTrustLevel::UntrustedProject => {
+                        return Err(SshError::DangerousConfigDirective(format!(
+                            "`{key_raw}` on line {line_no} is forbidden in untrusted project SSH configs"
+                        )));
+                    }
+                    ConfigTrustLevel::TrustedUser => {
+                        // Ignore dangerous execution directives; never run ProxyCommand/LocalCommand.
+                        continue;
+                    }
+                }
+            }
+
+            if key == "match" {
+                let tokens = tokenize_whitespace_or_quotes(&val)?;
+                let has_exec = tokens.iter().any(|t| t.eq_ignore_ascii_case("exec"));
+                if trust == ConfigTrustLevel::UntrustedProject || has_exec {
+                    return Err(SshError::DangerousConfigDirective(format!(
+                        "`Match` directive on line {line_no} is rejected by SSH security policy"
+                    )));
+                }
+                continue;
+            }
+
+            // Global defense: reject any non-pattern value starting with `-` (option injection).
+            if key != "host" && (val.starts_with('-') || val.trim_start().starts_with('-')) {
+                return Err(SshError::OptionInjectionBlocked(format!(
+                    "ssh_config `{key_raw}` value `{val}` on line {line_no} starts with `-`"
+                )));
+            }
+
+            match key.as_str() {
+                "host" => {
+                    if current_has_directives || current.patterns != vec!["*".to_owned()] {
+                        blocks.push(current);
+                    }
+                    let patterns = tokenize_whitespace_or_quotes(&val)?;
+                    if patterns.is_empty() {
+                        return Err(SshError::InvalidArgument(format!(
+                            "`Host` directive on line {line_no} requires at least one pattern"
+                        )));
+                    }
+                    for pat in &patterns {
+                        let check_pat = pat.strip_prefix('!').unwrap_or(pat);
+                        if check_pat.is_empty() || check_pat.starts_with('-') {
+                            return Err(SshError::OptionInjectionBlocked(format!(
+                                "invalid `Host` pattern `{pat}` on line {line_no}"
+                            )));
+                        }
+                    }
+                    current = SshConfigBlock {
+                        patterns,
+                        hostname: None,
+                        user: None,
+                        port: None,
+                        identity_key_handle: None,
+                        forwards: Vec::new(),
+                    };
+                    current_has_directives = false;
+                }
+
+                "hostname" => {
+                    let host = validate_ssh_host(&val)?;
+                    if current.hostname.is_none() {
+                        current.hostname = Some(host);
+                    }
+                    current_has_directives = true;
+                }
+
+                "user" => {
+                    let user = validate_ssh_user(&val)?;
+                    if current.user.is_none() {
+                        current.user = Some(user);
+                    }
+                    current_has_directives = true;
+                }
+
+                "port" => {
+                    let port = parse_port_str(&val, "ssh_config Port")?;
+                    if current.port.is_none() {
+                        current.port = Some(port);
+                    }
+                    current_has_directives = true;
+                }
+
+                "identityfile" => {
+                    let handle = derive_opaque_identity_handle(&val)?;
+                    if current.identity_key_handle.is_none() {
+                        current.identity_key_handle = Some(handle);
+                    }
+                    current_has_directives = true;
+                }
+
+                "localforward" => {
+                    let fwd = parse_config_forward(&val, SshForwardType::Local, line_no)?;
+                    current.forwards.push(fwd);
+                    current_has_directives = true;
+                }
+
+                "remoteforward" => {
+                    let fwd = parse_config_forward(&val, SshForwardType::Remote, line_no)?;
+                    current.forwards.push(fwd);
+                    current_has_directives = true;
+                }
+
+                "dynamicforward" => {
+                    let fwd = parse_port_forward_str(&val, SshForwardType::Dynamic)?;
+                    current.forwards.push(fwd);
+                    current_has_directives = true;
+                }
+
+                _ => {
+                    // Other benign OpenSSH client options (e.g. ServerAliveInterval) are ignored
+                    // after passing control-char and leading-`-` validation.
+                }
+            }
+        }
+
+        if current_has_directives || current.patterns != vec!["*".to_owned()] {
+            blocks.push(current);
+        }
+
+        Ok(Self { blocks })
+    }
+
+    /// Resolve an alias or hostname against all matching `Host` blocks using OpenSSH
+    /// first-match-wins semantics.
+    pub fn resolve(&self, query_host: &str) -> ResolvedHostConfig {
+        let mut out = ResolvedHostConfig::default();
+        for block in &self.blocks {
+            if host_patterns_match(&block.patterns, query_host) {
+                if out.hostname.is_none() {
+                    if let Some(hn) = &block.hostname {
+                        out.hostname = Some(hn.replace("%h", query_host));
+                    }
+                }
+                if out.user.is_none() {
+                    out.user = block.user.clone();
+                }
+                if out.port.is_none() {
+                    out.port = block.port;
+                }
+                if out.identity_key_handle.is_none() {
+                    out.identity_key_handle = block.identity_key_handle.clone();
+                }
+                for fwd in &block.forwards {
+                    if !out.forwards.contains(fwd) {
+                        out.forwards.push(fwd.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Return concrete (non-wildcard) host aliases declared in `Host` blocks.
+    pub fn concrete_aliases(&self) -> Vec<String> {
+        let mut aliases = Vec::new();
+        for block in &self.blocks {
+            for pat in &block.patterns {
+                if !pat.starts_with('!') && !pat.contains('*') && !pat.contains('?') {
+                    if !aliases.contains(pat) {
+                        aliases.push(pat.clone());
+                    }
+                }
+            }
+        }
+        aliases
+    }
+}
+
+/// Deterministically map an `IdentityFile` path identifier to an opaque [`SecretHandleId`]
+/// (`ssh-key-<16-hex-chars>`) without reading private key bytes or exposing raw paths.
+pub fn derive_opaque_identity_handle(identity_file_spec: &str) -> Result<SecretHandleId, SshError> {
+    let trimmed = identity_file_spec.trim();
+    if trimmed.is_empty() {
+        return Err(SshError::InvalidArgument(
+            "IdentityFile path must not be empty".to_owned(),
+        ));
+    }
+    validate_no_control_chars(trimmed, "IdentityFile")?;
+    if trimmed.starts_with('-') {
+        return Err(SshError::OptionInjectionBlocked(
+            "IdentityFile value must not start with `-`".to_owned(),
+        ));
+    }
+    let digest = Sha256::digest(trimmed.as_bytes());
+    let short_hex = hex::encode(&digest[..8]);
+    SecretHandleId::new(format!("ssh-key-{short_hex}"))
+        .map_err(|e| SshError::InvalidArgument(e.to_string()))
+}
+
+fn parse_config_forward(
+    val: &str,
+    fwd_type: SshForwardType,
+    line_no: usize,
+) -> Result<SshPortForward, SshError> {
+    // OpenSSH config syntax is `<[bind_addr:]listen_port> <target_host:target_port>`
+    // (two whitespace-separated tokens) OR colon-separated shorthand.
+    let parts = tokenize_whitespace_or_quotes(val)?;
+    match parts.as_slice() {
+        [single] => parse_port_forward_str(single, fwd_type),
+        [bind_and_port, target_and_port] => {
+            let combined = format!("{bind_and_port}:{target_and_port}");
+            parse_port_forward_str(&combined, fwd_type)
+        }
+        _ => Err(SshError::InvalidArgument(format!(
+            "invalid `{:?}` forward syntax on line {line_no}",
+            fwd_type
+        ))),
+    }
+}
+
+fn strip_config_comment(line: &str) -> &str {
+    let mut in_quotes = false;
+    for (idx, ch) in line.char_indices() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if ch == '#' && !in_quotes {
+            return &line[..idx];
+        }
+    }
+    line
+}
+
+fn split_directive(trimmed: &str) -> Option<(&str, &str)> {
+    let mut split_at = None;
+    for (idx, ch) in trimmed.char_indices() {
+        if ch.is_whitespace() || ch == '=' {
+            split_at = Some(idx);
+            break;
+        }
+    }
+    let idx = split_at?;
+    let key = &trimmed[..idx];
+    let mut rest = trimmed[idx..].trim_start();
+    if let Some(after_eq) = rest.strip_prefix('=') {
+        rest = after_eq.trim_start();
+    }
+    if key.is_empty() {
+        return None;
+    }
+    Some((key, rest))
+}
+
+fn unquote_config_value(val: &str) -> Result<String, SshError> {
+    if let Some(inner) = val.strip_prefix('"') {
+        let unquoted = inner.strip_suffix('"').ok_or_else(|| {
+            SshError::InvalidArgument("unclosed double quote in ssh_config value".to_owned())
+        })?;
+        return Ok(unquoted.to_owned());
+    }
+    Ok(val.to_owned())
+}
+
+fn tokenize_whitespace_or_quotes(input: &str) -> Result<Vec<String>, SshError> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+
+    for ch in input.chars() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if ch.is_whitespace() && !in_quotes {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        cur.push(ch);
+    }
+    if in_quotes {
+        return Err(SshError::InvalidArgument(
+            "unclosed quote in ssh_config arguments".to_owned(),
+        ));
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    Ok(tokens)
+}
+
+fn host_patterns_match(patterns: &[String], candidate: &str) -> bool {
+    let mut matched_positive = false;
+    for pat in patterns {
+        if let Some(neg) = pat.strip_prefix('!') {
+            if wildcard_match(neg, candidate) {
+                return false;
+            }
+        } else if wildcard_match(pat, candidate) {
+            matched_positive = true;
+        }
+    }
+    matched_positive
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern
+        .chars()
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let t: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
+
+    let mut pi = 0usize;
+    let mut ti = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
