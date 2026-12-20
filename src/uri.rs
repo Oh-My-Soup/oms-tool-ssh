@@ -62,9 +62,13 @@ fn percent_decode(input: &str) -> Result<String, SshError> {
             i += 1;
         }
     }
-    String::from_utf8(out).map_err(|e| {
+    let decoded = String::from_utf8(out).map_err(|e| {
         SshError::InvalidArgument(format!("SSH URI percent-decoding produced non-UTF-8: {e}"))
-    })
+    })?;
+    // Run full C0/C1/ESC/Unicode-Bidi validation AFTER percent-decoding so `%1b`, `%0a`,
+    // `%c2%85`, and `%e2%80%ae` cannot smuggle control characters past pre-decode checks!
+    validate_no_control_chars(&decoded, "decoded SSH URI")?;
+    Ok(decoded)
 }
 
 const fn hex_val(b: u8) -> Option<u8> {

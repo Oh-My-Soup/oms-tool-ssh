@@ -85,6 +85,7 @@ impl SshConfigFile {
             forwards: Vec::new(),
         };
         let mut current_has_directives = false;
+        let mut in_ignored_match = false;
 
         for (line_idx, raw_line) in content.lines().enumerate() {
             let line_no = line_idx + 1;
@@ -140,14 +141,26 @@ impl SshConfigFile {
                         "`Match` directive on line {line_no} is rejected by SSH security policy"
                     )));
                 }
+                // Enter ignored Match block so subsequent directives NEVER leak into the preceding `Host` block!
+                in_ignored_match = true;
+                continue;
+            }
+
+            if key == "host" {
+                in_ignored_match = false;
+            } else if in_ignored_match {
                 continue;
             }
 
             // Global defense: reject any non-pattern value starting with `-` (option injection).
-            if key != "host" && (val.starts_with('-') || val.trim_start().starts_with('-')) {
-                return Err(SshError::OptionInjectionBlocked(format!(
-                    "ssh_config `{key_raw}` value `{val}` on line {line_no} starts with `-`"
-                )));
+            if key != "host" {
+                let check_val = val.trim_start();
+                let unquoted_head = check_val.strip_prefix('"').unwrap_or(check_val);
+                if check_val.starts_with('-') || unquoted_head.starts_with('-') {
+                    return Err(SshError::OptionInjectionBlocked(format!(
+                        "ssh_config `{key_raw}` value `{val}` on line {line_no} starts with `-`"
+                    )));
+                }
             }
 
             match key.as_str() {
@@ -365,11 +378,14 @@ fn split_directive(trimmed: &str) -> Option<(&str, &str)> {
 }
 
 fn unquote_config_value(val: &str) -> Result<String, SshError> {
-    if let Some(inner) = val.strip_prefix('"') {
-        let unquoted = inner.strip_suffix('"').ok_or_else(|| {
-            SshError::InvalidArgument("unclosed double quote in ssh_config value".to_owned())
-        })?;
-        return Ok(unquoted.to_owned());
+    let quote_count = val.bytes().filter(|&b| b == b'"').count();
+    if quote_count % 2 != 0 {
+        return Err(SshError::InvalidArgument(
+            "unclosed double quote in ssh_config value".to_owned(),
+        ));
+    }
+    if quote_count == 2 && val.starts_with('"') && val.ends_with('"') {
+        return Ok(val[1..val.len() - 1].to_owned());
     }
     Ok(val.to_owned())
 }

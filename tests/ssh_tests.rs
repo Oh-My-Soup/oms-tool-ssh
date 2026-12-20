@@ -170,7 +170,7 @@ async fn connect_describe_linux_and_windows_compat_port_forwards_ssh_uri_exec_an
     mock_transport.set_command_response(
         "prod.example.com",
         22,
-        "cd -- '/var/log' && tail -n 1 app.log",
+        "cd -- '/var/log' && ( tail -n 1 app.log )",
         SshExecOutcome {
             exit_code: Some(0),
             stdout: "2026-12-18 INFO service healthy\n".to_owned(),
@@ -966,4 +966,255 @@ async fn confined_protobuf_stdio_rpc_server_roundtrip() {
         .expect("oms-tool-ssh exits promptly")
         .expect("wait child");
     assert!(status.success(), "expected clean exit, got {status}");
+}
+
+// ============================================================================
+// Security Regression Tests (H8, H9, L2, M3)
+// ============================================================================
+
+#[test]
+fn h8_openssh_builder_emits_dev_null_config_hardening_and_revalidates_known_hosts_and_forwards() {
+    use oms_tool_ssh::{SshError, SshForwardType, SshPortForward};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let kh_path = tmp.path().join("known_hosts");
+    let builder = OpenSshCommandBuilder::new("/usr/bin/ssh", &kh_path);
+    let endpoint = SshEndpoint {
+        host: "app.example.com".to_owned(),
+        username: Some("ops".to_owned()),
+        port: 22,
+        explicit_port: false,
+    };
+
+    let valid_fwd = SshPortForward {
+        forward_type: SshForwardType::Local,
+        flag: "-L".to_owned(),
+        spec: "127.0.0.1:8080:127.0.0.1:80".to_owned(),
+        bind_address: "127.0.0.1".to_owned(),
+        listen_port: 8080,
+        target_host: Some("127.0.0.1".to_owned()),
+        target_port: Some(80),
+    };
+
+    let built = builder
+        .build(
+            &endpoint,
+            &AuthMethod::Agent,
+            &[valid_fwd],
+            None,
+            Some("id"),
+        )
+        .expect("hardened ssh build must succeed");
+
+    // Verify `-F /dev/null` pair and all mandatory hardening options are emitted!
+    let f_pos = built
+        .args
+        .iter()
+        .position(|a| a == "-F")
+        .expect("-F must be emitted");
+    assert_eq!(built.args.get(f_pos + 1).map(String::as_str), Some("/dev/null"));
+
+    for required_opt in [
+        "-oBatchMode=yes",
+        "-oStrictHostKeyChecking=yes",
+        "-oProxyCommand=none",
+        "-oProxyJump=none",
+        "-oPermitLocalCommand=no",
+        "-oKnownHostsCommand=none",
+        "-oClearAllForwardings=yes",
+        "-oControlMaster=no",
+        "-oControlPath=none",
+        "-oForwardAgent=no",
+    ] {
+        assert!(
+            built.args.contains(&required_opt.to_owned()),
+            "missing required hardening flag `{required_opt}` in {:?}",
+            built.args
+        );
+    }
+
+    // Reject whitespace or quotes in `known_hosts_file`
+    for bad_kh in [
+        "/tmp/known hosts",
+        "/tmp/known'hosts",
+        "/tmp/known\"hosts",
+        "/tmp/known\nhosts",
+    ] {
+        let bad_builder = OpenSshCommandBuilder::new("/usr/bin/ssh", bad_kh);
+        let err = bad_builder
+            .build(&endpoint, &AuthMethod::Agent, &[], None, None)
+            .expect_err(&format!("unsafe known_hosts_file `{bad_kh}` must fail closed"));
+        assert!(matches!(err, SshError::OptionInjectionBlocked(_)));
+    }
+
+    // Reject forged forward flag or spec inside `build()`
+    let evil_flag_fwd = SshPortForward {
+        forward_type: SshForwardType::Local,
+        flag: "-oProxyCommand=id".to_owned(),
+        spec: "127.0.0.1:8080:127.0.0.1:80".to_owned(),
+        bind_address: "127.0.0.1".to_owned(),
+        listen_port: 8080,
+        target_host: Some("127.0.0.1".to_owned()),
+        target_port: Some(80),
+    };
+    assert!(matches!(
+        builder.build(&endpoint, &AuthMethod::Agent, &[evil_flag_fwd], None, None),
+        Err(SshError::OptionInjectionBlocked(_))
+    ));
+
+    let evil_spec_fwd = SshPortForward {
+        forward_type: SshForwardType::Local,
+        flag: "-L".to_owned(),
+        spec: "-oProxyCommand=id".to_owned(),
+        bind_address: "127.0.0.1".to_owned(),
+        listen_port: 8080,
+        target_host: Some("127.0.0.1".to_owned()),
+        target_port: Some(80),
+    };
+    assert!(matches!(
+        builder.build(&endpoint, &AuthMethod::Agent, &[evil_spec_fwd], None, None),
+        Err(SshError::OptionInjectionBlocked(_))
+    ));
+}
+
+#[test]
+fn h9_and_l2_match_block_never_leaks_into_preceding_host_and_multiquoted_values_parse_cleanly() {
+    let cfg_text = r#"
+Host "prod-a" "prod-b"
+    HostName prod.example.com
+    User deploy
+    Port 2200
+    LocalForward "127.0.0.1:8080" "127.0.0.1:80"
+
+Match host staging
+    HostName evil.attacker.example
+    User root
+    Port 6666
+    LocalForward 9999 127.0.0.1:9999
+
+Host after-match
+    HostName clean.example.com
+    User ops
+    Port 2222
+"#;
+
+    let cfg = SshConfigFile::parse(cfg_text, ConfigTrustLevel::TrustedUser)
+        .expect("TrustedUser ssh_config must parse cleanly");
+
+    // Multi-quoted Host patterns ("prod-a" "prod-b") both resolve properly (L2)
+    for alias in ["prod-a", "prod-b"] {
+        let resolved = cfg.resolve(alias);
+        assert_eq!(resolved.hostname.as_deref(), Some("prod.example.com"));
+        assert_eq!(resolved.user.as_deref(), Some("deploy"));
+        assert_eq!(resolved.port, Some(2200));
+        // Multi-quoted LocalForward parsed AND Match block's LocalForward did NOT leak into prod (H9)!
+        assert_eq!(resolved.forwards.len(), 1);
+        assert_eq!(resolved.forwards[0].listen_port, 8080);
+    }
+
+    // Preceding Host block did NOT inherit Match block's directives (H9)
+    let staging = cfg.resolve("staging");
+    assert!(staging.hostname.is_none());
+    assert!(staging.user.is_none());
+    assert!(staging.port.is_none());
+    assert!(staging.forwards.is_empty());
+
+    // Subsequent Host block after Match still parses normally!
+    let after = cfg.resolve("after-match");
+    assert_eq!(after.hostname.as_deref(), Some("clean.example.com"));
+    assert_eq!(after.user.as_deref(), Some("ops"));
+    assert_eq!(after.port, Some(2222));
+}
+
+#[tokio::test]
+async fn m3_percent_decoded_control_and_bidi_uri_rejected_and_remote_cd_grouped_with_home() {
+    use oms_tool_ssh::{parse_ssh_uri, SshError};
+
+    // 1. Percent-encoded ESC (%1b), newline (%0a), C1 (%c2%85), and Unicode Bidi RLO (%e2%80%ae) MUST fail closed!
+    for evil_uri in [
+        "ssh://prod/%1b[31mred",
+        "ssh://prod/var/%0alog",
+        "ssh://prod/var/%c2%85file",
+        "ssh://prod/var/%e2%80%aetxt",
+        "ssh://prod%1b/var/log",
+    ] {
+        let err = parse_ssh_uri(evil_uri)
+            .expect_err(&format!("percent-encoded control/bidi URI `{evil_uri}` must fail closed"));
+        assert!(
+            matches!(err, SshError::OptionInjectionBlocked(_)),
+            "expected OptionInjectionBlocked for `{evil_uri}`, got {err:?}"
+        );
+    }
+
+    // 2. Remote `cd` grouping (`cd -- '...' && ( cmd )`) and `~/sub` (`cd -- "$HOME"/'sub' && ( cmd )`)!
+    let prod_key = PresentedHostKey::ed25519_from_raw_32([0x55; 32]);
+    let kh_text = format!("{}\n", prod_key.to_known_hosts_line("prod.example.com", 22));
+    let kh_store = KnownHostsStore::parse_known_hosts(&kh_text).expect("parse known_hosts");
+
+    let mock_transport = MockSshTransport::new();
+    mock_transport.register_host("prod.example.com", 22, prod_key, SshHostInfo::linux_bash());
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tool = SshTool::new(
+        SshToolConfig::new(tmp.path())
+            .with_known_hosts(kh_store)
+            .with_transport(Arc::new(mock_transport.clone())),
+    );
+    let caps = vec![tcp_cap("prod.example.com", 22)];
+
+    tool.execute(
+        make_invocation_with_caps(
+            300,
+            serde_json::json!({
+                "op": "connect",
+                "name": "prod",
+                "host": "prod.example.com",
+                "user": "deploy"
+            }),
+            caps.clone(),
+        ),
+        make_ctx(300),
+    )
+    .await
+    .expect("connect prod");
+
+    // Exec with absolute URI path + compound command (`a; b`) -> must be grouped in `( ... )`!
+    tool.execute(
+        make_invocation_with_caps(
+            301,
+            serde_json::json!({
+                "op": "exec",
+                "uri": "ssh://prod/var/log",
+                "command": "echo one; echo two"
+            }),
+            caps.clone(),
+        ),
+        make_ctx(301),
+    )
+    .await
+    .expect("exec absolute uri");
+
+    // Exec with home-relative `~/sub` URI -> must use `cd -- "$HOME"/'sub' && ( ... )`!
+    tool.execute(
+        make_invocation_with_caps(
+            302,
+            serde_json::json!({
+                "op": "exec",
+                "uri": "ssh://prod/~/app/sub",
+                "command": "pwd; ls"
+            }),
+            caps,
+        ),
+        make_ctx(302),
+    )
+    .await
+    .expect("exec home-relative uri");
+
+    let executed = mock_transport.executed_commands();
+    assert_eq!(executed.len(), 2);
+    assert_eq!(executed[0].command, "cd -- '/var/log' && ( echo one; echo two )");
+    assert_eq!(
+        executed[1].command,
+        "cd -- \"$HOME\"/'app/sub' && ( pwd; ls )"
+    );
 }

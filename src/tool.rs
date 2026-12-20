@@ -793,13 +793,24 @@ impl SshTool {
                 "exec `command` must not be empty".to_owned(),
             ));
         }
-        // Reject NUL, raw ESC, and bidi control characters in remote commands.
+        // Reject NUL, raw ESC, non-whitespace C0/C1 controls, and Unicode bidi overrides in remote commands.
         for ch in raw_cmd.chars() {
-            if ch == '\0' || ch == '\x1b' {
-                return Err(SshError::OptionInjectionBlocked(
-                    "remote SSH command contains forbidden NUL or ESC control characters"
-                        .to_owned(),
-                ));
+            let cp = ch as u32;
+            let is_bidi = matches!(
+                ch,
+                '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            );
+            let is_disallowed_ctrl = (cp < 0x20 && !matches!(ch, '\t' | '\n' | '\r'))
+                || cp == 0x7f
+                || (0x80..=0x9f).contains(&cp);
+            if ch == '\0' || ch == '\x1b' || is_bidi || is_disallowed_ctrl {
+                return Err(SshError::OptionInjectionBlocked(format!(
+                    "remote SSH command contains forbidden control character U+{cp:04X}"
+                )));
             }
         }
 
@@ -860,12 +871,14 @@ impl SshTool {
         };
 
         let effective_command = match &remote_cwd {
-            Some(dir) if dir == "~" => format!("cd && {raw_cmd}"),
+            Some(dir) if dir == "~" || dir == "~/" => {
+                format!("cd -- \"$HOME\" && ( {raw_cmd} )")
+            }
             Some(dir) if dir.starts_with("~/") => {
                 let rel = &dir[2..];
-                format!("cd -- {} && {raw_cmd}", shell_single_quote(rel))
+                format!("cd -- \"$HOME\"/{} && ( {raw_cmd} )", shell_single_quote(rel))
             }
-            Some(dir) => format!("cd -- {} && {raw_cmd}", shell_single_quote(dir)),
+            Some(dir) => format!("cd -- {} && ( {raw_cmd} )", shell_single_quote(dir)),
             None => raw_cmd.to_owned(),
         };
 

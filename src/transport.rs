@@ -3,9 +3,11 @@
 //! clean env), OS-confined [`ConfinedOpenSshTransport`], and deterministic [`MockSshTransport`].
 
 use crate::known_hosts::PresentedHostKey;
-use crate::security::{validate_no_control_chars, validate_ssh_host, validate_ssh_user};
+use crate::security::{
+    parse_port_forward_str, validate_no_control_chars, validate_ssh_host, validate_ssh_user,
+};
 use crate::types::{
-    AuthMethod, SshEndpoint, SshError, SshExecOutcome, SshHostInfo, SshPortForward,
+    AuthMethod, SshEndpoint, SshError, SshExecOutcome, SshForwardType, SshHostInfo, SshPortForward,
 };
 use async_trait::async_trait;
 use oms_confinement::{spawn_confined_with_stdio, ConfinementPolicy, StdioConfig};
@@ -138,14 +140,31 @@ impl OpenSshCommandBuilder {
             SshError::InvalidArgument("known_hosts path must be valid UTF-8".to_owned())
         })?;
         validate_no_control_chars(kh_str, "known_hosts_file")?;
+        if kh_str.is_empty()
+            || kh_str
+                .chars()
+                .any(|c| c.is_whitespace() || c == '\'' || c == '"')
+        {
+            return Err(SshError::OptionInjectionBlocked(
+                "known_hosts_file must be non-empty and must not contain whitespace or quotes"
+                    .to_owned(),
+            ));
+        }
 
         let mut args = vec![
+            "-F".to_owned(),
+            "/dev/null".to_owned(),
             "-oBatchMode=yes".to_owned(),
             "-oStrictHostKeyChecking=yes".to_owned(),
             format!("-oUserKnownHostsFile={kh_str}"),
             "-oGlobalKnownHostsFile=/dev/null".to_owned(),
             "-oProxyCommand=none".to_owned(),
+            "-oProxyJump=none".to_owned(),
             "-oPermitLocalCommand=no".to_owned(),
+            "-oKnownHostsCommand=none".to_owned(),
+            "-oClearAllForwardings=yes".to_owned(),
+            "-oControlMaster=no".to_owned(),
+            "-oControlPath=none".to_owned(),
             "-oForwardAgent=no".to_owned(),
             format!("-oConnectTimeout={}", self.connect_timeout_secs),
             "-p".to_owned(),
@@ -173,8 +192,32 @@ impl OpenSshCommandBuilder {
         }
 
         for fwd in forwards {
-            args.push(fwd.flag.clone());
-            args.push(fwd.spec.clone());
+            let expected_type = match fwd.flag.as_str() {
+                "-L" => SshForwardType::Local,
+                "-R" => SshForwardType::Remote,
+                "-D" => SshForwardType::Dynamic,
+                other => {
+                    return Err(SshError::OptionInjectionBlocked(format!(
+                        "forbidden SSH forward flag `{other}`; expected `-L`, `-R`, or `-D`"
+                    )));
+                }
+            };
+            validate_no_control_chars(&fwd.spec, "forward spec")?;
+            if fwd.spec.starts_with('-') || fwd.spec.chars().any(char::is_whitespace) {
+                return Err(SshError::OptionInjectionBlocked(format!(
+                    "malformed SSH forward spec `{}`",
+                    fwd.spec
+                )));
+            }
+            let validated_fwd = parse_port_forward_str(&fwd.spec, expected_type)?;
+            if validated_fwd.flag != fwd.flag {
+                return Err(SshError::OptionInjectionBlocked(format!(
+                    "SSH forward spec `{}` conflicts with flag `{}`",
+                    fwd.spec, fwd.flag
+                )));
+            }
+            args.push(validated_fwd.flag);
+            args.push(validated_fwd.spec);
         }
 
         if remote_command.is_none() {
