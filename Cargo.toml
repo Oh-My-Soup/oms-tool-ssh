@@ -3,8 +3,9 @@ name = "oms-tool-ssh"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.100.1"
-license = "MIT OR Apache-2.0"
-description = "Hardened SSH session, port-forwarding, and remote command execution tool with mandatory host-key pinning, opaque SecretHandleId credentials, zero option-injection, and Protobuf stdio RPC server for OMS v2 (RFC-0001 v5 Phase 3)"
+license = "MIT"
+repository = "https://github.com/Oh-My-Soup/oms-tool-ssh"
+description = "SSH session and remote command tool for OMS"
 
 [dependencies]
 async-trait = "0.1"
