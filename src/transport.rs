@@ -345,7 +345,7 @@ impl ConfinedOpenSshTransport {
                         if let Some(h) = err_task { h.abort(); }
                         Ok(cap.lock().unwrap().into_outcome(None, true))
                     }
-                    _ = wait_cancel(cancel) => {
+                    _ = cancel.cancelled() => {
                         let _ = child.kill().await;
                         let _ = child.wait().await;
                         if let Some(h) = out_task { h.abort(); }
@@ -391,7 +391,7 @@ impl ConfinedOpenSshTransport {
                         if let Some(h) = err_task { h.abort(); }
                         Ok(cap.lock().unwrap().into_outcome(None, true))
                     }
-                    _ = wait_cancel(cancel) => {
+                    _ = cancel.cancelled() => {
                         let _ = child.kill_tree().await;
                         if let Some(h) = out_task { h.abort(); }
                         if let Some(h) = err_task { h.abort(); }
@@ -550,13 +550,6 @@ async fn drain_pipe<R: AsyncRead + Unpin>(
         if let Ok(mut guard) = cap.lock() {
             guard.push(&buf[..n], is_stdout);
         }
-    }
-}
-
-async fn wait_cancel(cancel: &mut CancelSignal) {
-    cancel.cancelled().await;
-    if !cancel.is_cancelled() {
-        std::future::pending::<()>().await;
     }
 }
 
