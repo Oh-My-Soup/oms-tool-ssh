@@ -1,14 +1,18 @@
 //! `ssh://<session-name>/<path>` (and single-hop `/ssh:[user@]host[#port]:<path>` TRAMP)
 //! internal URI parser and session resolver (faithful to upstream `ssh/remote-path.ts`).
 
-use crate::security::{
-    parse_port_str, parse_ssh_destination, validate_no_control_chars, validate_session_name,
-    validate_ssh_host, validate_ssh_user,
-};
-use crate::ssh_config::SshConfigFile;
-use crate::types::{SshEndpoint, SshError, DEFAULT_SSH_PORT};
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    security::{
+        parse_port_str, parse_ssh_destination, validate_no_control_chars, validate_session_name,
+        validate_ssh_host, validate_ssh_user,
+    },
+    ssh_config::SshConfigFile,
+    types::{DEFAULT_SSH_PORT, SshEndpoint, SshError},
+};
 
 /// Parsed syntax of an `ssh://` URI or single-hop `/ssh:` TRAMP path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

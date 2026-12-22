@@ -3,24 +3,14 @@
 //! `known_hosts` SHA-256 host-key pinning, opaque `SecretHandleId` credentials, zero
 //! option-injection, and strict `NetworkConnect` / port-forward policy enforcement.
 
-use crate::known_hosts::KnownHostsStore;
-use crate::security::{
-    enforce_port_forward_policy, parse_port_forward_str, parse_port_forward_structured,
-    parse_ssh_destination, validate_no_control_chars, validate_session_name, validate_ssh_host,
-    validate_ssh_user, verify_network_connect_capability, verify_secret_use_capability,
-    PortForwardPolicy, StructuredForwardInput,
+use std::{
+    collections::BTreeMap,
+    fmt,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
 };
-use crate::ssh_config::SshConfigFile;
-use crate::transport::{
-    ConfinedOpenSshTransport, OpenSshCommandBuilder, OpenSshExecutionMode, SshTransport,
-};
-use crate::types::{
-    describe_session, AuthMethod, SshEndpoint, SshError, SshForwardType, SshHostInfo, SshOp,
-    SshPortForward, SshSessionInfo, DEFAULT_EXEC_TIMEOUT_MS, DEFAULT_MAX_OUTPUT_BYTES,
-    DEFAULT_SSH_PORT, MAX_EXEC_TIMEOUT_MS, MAX_OUTPUT_BYTES_CAP, OPENSSH_CLIENT_HANDLE,
-    SSH_TOOL_ID,
-};
-use crate::uri::resolve_ssh_uri;
+
 use async_trait::async_trait;
 use oms_contracts::{
     ApprovalSeverity, CapabilitySpec, ContentBlock, MountMode, NetworkProtocol, RedirectPolicy,
@@ -29,11 +19,27 @@ use oms_contracts::{
 };
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::fmt;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+
+use crate::{
+    known_hosts::KnownHostsStore,
+    security::{
+        PortForwardPolicy, StructuredForwardInput, enforce_port_forward_policy,
+        parse_port_forward_str, parse_port_forward_structured, parse_ssh_destination,
+        validate_no_control_chars, validate_session_name, validate_ssh_host, validate_ssh_user,
+        verify_network_connect_capability, verify_secret_use_capability,
+    },
+    ssh_config::SshConfigFile,
+    transport::{
+        ConfinedOpenSshTransport, OpenSshCommandBuilder, OpenSshExecutionMode, SshTransport,
+    },
+    types::{
+        AuthMethod, DEFAULT_EXEC_TIMEOUT_MS, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_SSH_PORT,
+        MAX_EXEC_TIMEOUT_MS, MAX_OUTPUT_BYTES_CAP, OPENSSH_CLIENT_HANDLE, SSH_TOOL_ID, SshEndpoint,
+        SshError, SshForwardType, SshHostInfo, SshOp, SshPortForward, SshSessionInfo,
+        describe_session,
+    },
+    uri::resolve_ssh_uri,
+};
 
 /// Configuration for [`SshTool`].
 #[derive(Clone)]
@@ -288,11 +294,7 @@ pub struct SshTool {
 
 impl fmt::Debug for SshTool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let count = self
-            .sessions
-            .lock()
-            .map(|g| g.len())
-            .unwrap_or_default();
+        let count = self.sessions.lock().map(|g| g.len()).unwrap_or_default();
         f.debug_struct("SshTool")
             .field("config", &self.config)
             .field("active_session_count", &count)
@@ -324,11 +326,10 @@ impl SshTool {
 
     async fn verify_endpoint_host_key(&self, endpoint: &SshEndpoint) -> Result<String, SshError> {
         let presented = self.config.transport.fetch_host_key(endpoint).await?;
-        let verified = self.config.known_hosts.verify_host_key(
-            &endpoint.host,
-            endpoint.port,
-            &presented,
-        )?;
+        let verified =
+            self.config
+                .known_hosts
+                .verify_host_key(&endpoint.host, endpoint.port, &presented)?;
         Ok(verified.sha256_fingerprint)
     }
 
@@ -571,7 +572,10 @@ impl SshTool {
     fn handle_list(&self) -> Result<ToolOutput, SshError> {
         let mut sessions: Vec<SshSessionInfo> = {
             let guard = self.sessions.lock().expect("sessions mutex not poisoned");
-            guard.values().map(ActiveSessionRecord::to_public_info).collect()
+            guard
+                .values()
+                .map(ActiveSessionRecord::to_public_info)
+                .collect()
         };
 
         if let Some(cfg) = &self.config.ssh_config {
@@ -817,8 +821,7 @@ impl SshTool {
         let (target_name, remote_cwd) = if let Some(uri_str) = &input.uri {
             validate_no_control_chars(uri_str, "uri")?;
             let open_map = self.open_session_endpoints();
-            let resolved =
-                resolve_ssh_uri(uri_str, &open_map, self.config.ssh_config.as_deref())?;
+            let resolved = resolve_ssh_uri(uri_str, &open_map, self.config.ssh_config.as_deref())?;
             let cwd = (resolved.remote_path != "/").then_some(resolved.remote_path);
             (resolved.session_name, cwd)
         } else {
@@ -876,7 +879,10 @@ impl SshTool {
             }
             Some(dir) if dir.starts_with("~/") => {
                 let rel = &dir[2..];
-                format!("cd -- \"$HOME\"/{} && ( {raw_cmd} )", shell_single_quote(rel))
+                format!(
+                    "cd -- \"$HOME\"/{} && ( {raw_cmd} )",
+                    shell_single_quote(rel)
+                )
             }
             Some(dir) => format!("cd -- {} && ( {raw_cmd} )", shell_single_quote(dir)),
             None => raw_cmd.to_owned(),
@@ -915,9 +921,7 @@ impl SshTool {
             if !rendered.is_empty() && !rendered.ends_with('\n') {
                 rendered.push('\n');
             }
-            rendered.push_str(&format!(
-                "[output truncated to {max_output_bytes} bytes]"
-            ));
+            rendered.push_str(&format!("[output truncated to {max_output_bytes} bytes]"));
         }
         let is_error = outcome.timed_out || outcome.exit_code != Some(0);
         if rendered.is_empty() && is_error {
@@ -946,8 +950,7 @@ impl SshTool {
 #[async_trait]
 impl Tool for SshTool {
     fn descriptor(&self) -> ToolDescriptor {
-        let ssh_handle =
-            ResourceHandleId::new(OPENSSH_CLIENT_HANDLE).expect("static handle valid");
+        let ssh_handle = ResourceHandleId::new(OPENSSH_CLIENT_HANDLE).expect("static handle valid");
 
         ToolDescriptor {
             tool_id: SSH_TOOL_ID.to_owned(),
@@ -1058,10 +1061,8 @@ impl Tool for SshTool {
             ));
         }
 
-        let input: SshToolInput =
-            serde_json::from_value(invocation.arguments_json.clone()).map_err(|e| {
-                SdkError::InvalidArgument(format!("invalid ssh tool arguments: {e}"))
-            })?;
+        let input: SshToolInput = serde_json::from_value(invocation.arguments_json.clone())
+            .map_err(|e| SdkError::InvalidArgument(format!("invalid ssh tool arguments: {e}")))?;
 
         ctx.progress
             .emit(format!("ssh op={}", input.op.as_str()), None, None)

@@ -1,10 +1,11 @@
 //! Pure-Rust OpenSSH `known_hosts` parser and mandatory SHA-256 host-key pinning verifier
 //! (Ed25519, ECDSA-nistp256/384/521, RSA) with zero Trust-On-First-Use (MITM fail-closed).
 
-use crate::types::{SshError, DEFAULT_SSH_PORT};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::types::{DEFAULT_SSH_PORT, SshError};
 
 /// Supported SSH host-key algorithms for `known_hosts` pinning.
 pub const SUPPORTED_HOST_KEY_ALGORITHMS: &[&str] = &[
@@ -47,9 +48,7 @@ impl PresentedHostKey {
     /// Validate an RFC 4253 SSH public key wire blob and compute its `SHA256:...` fingerprint.
     pub fn from_wire_blob(algorithm: &str, wire_blob: Vec<u8>) -> Result<Self, SshError> {
         let expected_wire_type = canonical_wire_key_type(algorithm).ok_or_else(|| {
-            SshError::InvalidArgument(format!(
-                "unsupported SSH host key algorithm `{algorithm}`"
-            ))
+            SshError::InvalidArgument(format!("unsupported SSH host key algorithm `{algorithm}`"))
         })?;
         if wire_blob.len() < 8 {
             return Err(SshError::InvalidArgument(

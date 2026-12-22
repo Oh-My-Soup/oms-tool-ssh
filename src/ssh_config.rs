@@ -2,14 +2,18 @@
 //! defenses, dangerous-directive blocking (`ProxyCommand`, `LocalCommand`), and deterministic
 //! mapping of `IdentityFile` paths to opaque [`SecretHandleId`] handles (RFC-0001 v5 §4.3, R19, B5).
 
-use crate::security::{
-    parse_port_forward_str, parse_port_str, validate_no_control_chars, validate_ssh_host,
-    validate_ssh_user,
-};
-use crate::types::{SshError, SshForwardType, SshPortForward};
+use std::fmt;
+
 use oms_contracts::SecretHandleId;
 use sha2::{Digest, Sha256};
-use std::fmt;
+
+use crate::{
+    security::{
+        parse_port_forward_str, parse_port_str, validate_no_control_chars, validate_ssh_host,
+        validate_ssh_user,
+    },
+    types::{SshError, SshForwardType, SshPortForward},
+};
 
 /// Trust provenance of an OpenSSH configuration file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -434,10 +438,7 @@ fn host_patterns_match(patterns: &[String], candidate: &str) -> bool {
 }
 
 fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern
-        .chars()
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
+    let p: Vec<char> = pattern.chars().map(|c| c.to_ascii_lowercase()).collect();
     let t: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
 
     let mut pi = 0usize;

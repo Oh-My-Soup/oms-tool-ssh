@@ -31,20 +31,24 @@ pub mod transport;
 pub mod types;
 pub mod uri;
 
+use std::sync::Arc;
+
 pub use known_hosts::{
-    compute_openssh_sha256_fingerprint, KnownHostsStore, PresentedHostKey, VerifiedHostKey,
-    SUPPORTED_HOST_KEY_ALGORITHMS,
+    KnownHostsStore, PresentedHostKey, SUPPORTED_HOST_KEY_ALGORITHMS, VerifiedHostKey,
+    compute_openssh_sha256_fingerprint,
 };
+use oms_contracts::{ConnectionEpoch, ContractSlot, TrustClass};
 pub use oms_sdk::Tool as ToolExecutor;
+use oms_sdk::{RpcToolServer, SdkError, default_handshake_info};
+use oms_wire::{WireLimits, proto::HandshakeInfo};
 pub use security::{
-    enforce_port_forward_policy, is_loopback_host, parse_port_forward_str,
-    parse_port_forward_structured, parse_ssh_destination, validate_no_control_chars,
-    validate_session_name, validate_ssh_host, validate_ssh_user,
-    verify_network_connect_capability, verify_secret_use_capability, ParsedDestination,
-    PortForwardPolicy, StructuredForwardInput,
+    ParsedDestination, PortForwardPolicy, StructuredForwardInput, enforce_port_forward_policy,
+    is_loopback_host, parse_port_forward_str, parse_port_forward_structured, parse_ssh_destination,
+    validate_no_control_chars, validate_session_name, validate_ssh_host, validate_ssh_user,
+    verify_network_connect_capability, verify_secret_use_capability,
 };
 pub use ssh_config::{
-    derive_opaque_identity_handle, ConfigTrustLevel, ResolvedHostConfig, SshConfigFile,
+    ConfigTrustLevel, ResolvedHostConfig, SshConfigFile, derive_opaque_identity_handle,
 };
 pub use tool::{SshTool, SshToolConfig};
 pub use transport::{
@@ -52,18 +56,12 @@ pub use transport::{
     OpenSshExecutionMode, RecordedSshExec, SshTransport,
 };
 pub use types::{
-    describe_host_info, describe_session, AuthMethod, SshEndpoint, SshError, SshExecOutcome,
-    SshForwardType, SshHostInfo, SshOp, SshPortForward, SshSessionInfo, DEFAULT_EXEC_TIMEOUT_MS,
-    DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_SSH_PORT, MAX_EXEC_TIMEOUT_MS, MAX_OUTPUT_BYTES_CAP,
-    MAX_SESSION_NAME_LEN, OPENSSH_CLIENT_HANDLE, SSH_TOOL_ID,
+    AuthMethod, DEFAULT_EXEC_TIMEOUT_MS, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_SSH_PORT,
+    MAX_EXEC_TIMEOUT_MS, MAX_OUTPUT_BYTES_CAP, MAX_SESSION_NAME_LEN, OPENSSH_CLIENT_HANDLE,
+    SSH_TOOL_ID, SshEndpoint, SshError, SshExecOutcome, SshForwardType, SshHostInfo, SshOp,
+    SshPortForward, SshSessionInfo, describe_host_info, describe_session,
 };
-pub use uri::{parse_ssh_uri, resolve_ssh_uri, ParsedSshUri, ResolvedSshLocation};
-
-use oms_contracts::{ConnectionEpoch, ContractSlot, TrustClass};
-use oms_sdk::{default_handshake_info, RpcToolServer, SdkError};
-use oms_wire::proto::HandshakeInfo;
-use oms_wire::WireLimits;
-use std::sync::Arc;
+pub use uri::{ParsedSshUri, ResolvedSshLocation, parse_ssh_uri, resolve_ssh_uri};
 
 /// Canonical OMS module identifier advertised in `oms-module.toml` and RPC `Hello`.
 pub const MODULE_ID: &str = "oms/tool-ssh";

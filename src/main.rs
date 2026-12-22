@@ -3,16 +3,13 @@
 
 #![forbid(unsafe_code)]
 
+use std::{env, path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
+
 use oms_contracts::ConnectionEpoch;
 use oms_tool_ssh::{
-    serve_tool_stdio, ConfigTrustLevel, ConfinedOpenSshTransport, KnownHostsStore,
-    OpenSshCommandBuilder, OpenSshExecutionMode, SshConfigFile, SshToolConfig,
+    ConfigTrustLevel, ConfinedOpenSshTransport, KnownHostsStore, OpenSshCommandBuilder,
+    OpenSshExecutionMode, SshConfigFile, SshToolConfig, serve_tool_stdio,
 };
-use std::env;
-use std::path::PathBuf;
-use std::process::ExitCode;
-use std::sync::Arc;
-use std::time::Duration;
 
 struct CliOptions {
     connection_epoch: ConnectionEpoch,
@@ -71,8 +68,9 @@ where
 
     let workspace_dir = match workspace_dir {
         Some(dir) => dir,
-        None => env::current_dir()
-            .map_err(|e| format!("failed to determine current directory: {e}"))?,
+        None => {
+            env::current_dir().map_err(|e| format!("failed to determine current directory: {e}"))?
+        }
     };
 
     Ok(CliOptions {

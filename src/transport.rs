@@ -2,22 +2,29 @@
 //! `-oBatchMode=yes`, `-oStrictHostKeyChecking=yes`, `-oProxyCommand=none`, `-oPermitLocalCommand=no`,
 //! clean env), OS-confined [`ConfinedOpenSshTransport`], and deterministic [`MockSshTransport`].
 
-use crate::known_hosts::PresentedHostKey;
-use crate::security::{
-    parse_port_forward_str, validate_no_control_chars, validate_ssh_host, validate_ssh_user,
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::Duration,
 };
-use crate::types::{
-    AuthMethod, SshEndpoint, SshError, SshExecOutcome, SshForwardType, SshHostInfo, SshPortForward,
-};
+
 use async_trait::async_trait;
-use oms_confinement::{spawn_confined_with_stdio, ConfinementPolicy, StdioConfig};
+use oms_confinement::{ConfinementPolicy, StdioConfig, spawn_confined_with_stdio};
 use oms_sdk::CancelSignal;
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
+
+use crate::{
+    known_hosts::PresentedHostKey,
+    security::{
+        parse_port_forward_str, validate_no_control_chars, validate_ssh_host, validate_ssh_user,
+    },
+    types::{
+        AuthMethod, SshEndpoint, SshError, SshExecOutcome, SshForwardType, SshHostInfo,
+        SshPortForward,
+    },
+};
 
 /// Pluggable async SSH client transport boundary.
 #[async_trait]
@@ -366,7 +373,9 @@ impl ConfinedOpenSshTransport {
                     built.args.iter().map(String::as_str),
                     StdioConfig::NullStdinPipedOutputs,
                 )
-                .map_err(|e| SshError::CapabilityDenied(format!("confined ssh spawn failed: {e}")))?;
+                .map_err(|e| {
+                    SshError::CapabilityDenied(format!("confined ssh spawn failed: {e}"))
+                })?;
 
                 let cap = Arc::new(Mutex::new(BoundedBuffers::new(max_output_bytes)));
                 let out_task = child.take_stdout().map(|r| {

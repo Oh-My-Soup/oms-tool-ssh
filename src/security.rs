@@ -2,10 +2,11 @@
 //! destination & port-forward parsers, loopback/privileged-port enforcement, and
 //! `NetworkConnect` / `SecretUse` capability checks (RFC-0001 v5 §4.3, R19, B5).
 
-use crate::types::{
-    SshError, SshForwardType, SshPortForward, DEFAULT_SSH_PORT, MAX_SESSION_NAME_LEN,
-};
 use oms_contracts::{CapabilitySpec, NetworkProtocol, SecretHandleId};
+
+use crate::types::{
+    DEFAULT_SSH_PORT, MAX_SESSION_NAME_LEN, SshError, SshForwardType, SshPortForward,
+};
 
 /// Policy flags governing SSH port-forward validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -213,9 +214,10 @@ pub fn validate_session_name(raw: &str) -> Result<String, SshError> {
             "SSH session name `{raw}` must not contain whitespace, slashes, `?`, or `#`"
         )));
     }
-    if !raw.chars().all(|c| {
-        c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@' | ':' | '[' | ']')
-    }) {
+    if !raw
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@' | ':' | '[' | ']'))
+    {
         return Err(SshError::OptionInjectionBlocked(format!(
             "SSH session name `{raw}` contains forbidden metacharacters"
         )));
@@ -315,9 +317,7 @@ pub fn parse_port_str(raw: &str, label: &str) -> Result<u16, SshError> {
         )));
     }
     let port: u16 = raw.parse().map_err(|_| {
-        SshError::InvalidArgument(format!(
-            "SSH {label} port `{raw}` out of range 1..=65535"
-        ))
+        SshError::InvalidArgument(format!("SSH {label} port `{raw}` out of range 1..=65535"))
     })?;
     if port == 0 {
         return Err(SshError::InvalidArgument(format!(
@@ -661,7 +661,8 @@ pub fn verify_network_connect_capability(
     let expected_tcp = format!("tcp://{host_fmt}:{resolved_port}");
     let expected_ssh = format!("ssh://{host_fmt}:{resolved_port}");
     let expected_bare = format!("{host_fmt}:{resolved_port}");
-    let expected_default_host = (resolved_port == DEFAULT_SSH_PORT).then(|| format!("tcp://{host_fmt}"));
+    let expected_default_host =
+        (resolved_port == DEFAULT_SSH_PORT).then(|| format!("tcp://{host_fmt}"));
     let wildcard_port = format!("tcp://*:{resolved_port}");
 
     let allowed = granted_capabilities.iter().any(|cap| match cap {

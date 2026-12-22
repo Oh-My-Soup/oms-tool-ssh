@@ -3,29 +3,26 @@
 
 #![forbid(unsafe_code)]
 
+use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+
 use async_trait::async_trait;
 use oms_contracts::{
-    BranchId, CapabilitySpec, ConnectionEpoch, ContentBlock, ContractSlot, LogicalCallId,
-    ModuleId, ModuleManifest, ModuleTransport, MountMode, NetworkProtocol, PublisherId,
-    RedirectPolicy, SecretHandleId, SessionId, SpeculationClass, ToolInvocation, TrustClass,
-    TurnId,
+    BranchId, CapabilitySpec, ConnectionEpoch, ContentBlock, ContractSlot, LogicalCallId, ModuleId,
+    ModuleManifest, ModuleTransport, MountMode, NetworkProtocol, PublisherId, RedirectPolicy,
+    SecretHandleId, SessionId, SpeculationClass, ToolInvocation, TrustClass, TurnId,
 };
 use oms_sdk::{
-    default_handshake_info, CancelSignal, HostCapProxy, HostFsListRequest, HostFsListResponse,
-    HostFsReadRequest, HostFsReadResponse, ProgressReporter, RpcToolClient, SdkError, Tool,
-    ToolExecutionContext,
+    CancelSignal, HostCapProxy, HostFsListRequest, HostFsListResponse, HostFsReadRequest,
+    HostFsReadResponse, ProgressReporter, RpcToolClient, SdkError, Tool, ToolExecutionContext,
+    default_handshake_info,
 };
 use oms_tool_ssh::{
-    describe_host_info, module_manifest_toml, parse_ssh_uri, resolve_ssh_uri, AuthMethod,
-    ConfigTrustLevel, KnownHostsStore, MockSshTransport, OpenSshCommandBuilder, PresentedHostKey,
-    SshConfigFile, SshEndpoint, SshExecOutcome, SshHostInfo, SshTool, SshToolConfig, MODULE_ID,
-    SSH_TOOL_ID,
+    AuthMethod, ConfigTrustLevel, KnownHostsStore, MODULE_ID, MockSshTransport,
+    OpenSshCommandBuilder, PresentedHostKey, SSH_TOOL_ID, SshConfigFile, SshEndpoint,
+    SshExecOutcome, SshHostInfo, SshTool, SshToolConfig, describe_host_info, module_manifest_toml,
+    parse_ssh_uri, resolve_ssh_uri,
 };
 use oms_wire::{WireDeadlines, WireLimits};
-use std::path::PathBuf;
-use std::process::Stdio;
-use std::sync::Arc;
-use std::time::Duration;
 
 struct NoopHostProxy;
 
@@ -117,7 +114,11 @@ fn manifest_descriptor_and_openssh_command_builder_hardening() {
         .expect("valid OpenSSH command must build");
 
     assert!(built.args.contains(&"-oBatchMode=yes".to_owned()));
-    assert!(built.args.contains(&"-oStrictHostKeyChecking=yes".to_owned()));
+    assert!(
+        built
+            .args
+            .contains(&"-oStrictHostKeyChecking=yes".to_owned())
+    );
     assert!(built.args.contains(&"-oProxyCommand=none".to_owned()));
     assert!(built.args.contains(&"-oPermitLocalCommand=no".to_owned()));
     assert!(built.args.contains(&"-oForwardAgent=no".to_owned()));
@@ -141,9 +142,11 @@ fn manifest_descriptor_and_openssh_command_builder_hardening() {
         port: 22,
         explicit_port: false,
     };
-    assert!(builder
-        .build(&evil_ep, &AuthMethod::Agent, &[], None, None)
-        .is_err());
+    assert!(
+        builder
+            .build(&evil_ep, &AuthMethod::Agent, &[], None, None)
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -161,12 +164,7 @@ async fn connect_describe_linux_and_windows_compat_port_forwards_ssh_uri_exec_an
     let kh_store = KnownHostsStore::parse_known_hosts(&kh_text).expect("parse known_hosts");
 
     let mock_transport = MockSshTransport::new();
-    mock_transport.register_host(
-        "prod.example.com",
-        22,
-        prod_key,
-        SshHostInfo::linux_bash(),
-    );
+    mock_transport.register_host("prod.example.com", 22, prod_key, SshHostInfo::linux_bash());
     mock_transport.set_command_response(
         "prod.example.com",
         22,
@@ -231,7 +229,8 @@ async fn connect_describe_linux_and_windows_compat_port_forwards_ssh_uri_exec_an
         panic!("expected text block");
     };
     assert!(
-        linux_txt.contains("prod-box → deploy@prod.example.com · key auth · linux/bash · open session"),
+        linux_txt
+            .contains("prod-box → deploy@prod.example.com · key auth · linux/bash · open session"),
         "unexpected connect text: {linux_txt}"
     );
 
@@ -297,9 +296,12 @@ async fn connect_describe_linux_and_windows_compat_port_forwards_ssh_uri_exec_an
     assert_eq!(parsed_uri.remote_path, "/var/log/app.log");
     assert!(!parsed_uri.home_relative);
 
-    let resolved_loc =
-        resolve_ssh_uri("ssh://prod-box/var/log/app.log", &tool.open_session_endpoints(), None)
-            .expect("resolve ssh:// URI against open session");
+    let resolved_loc = resolve_ssh_uri(
+        "ssh://prod-box/var/log/app.log",
+        &tool.open_session_endpoints(),
+        None,
+    )
+    .expect("resolve ssh:// URI against open session");
     assert_eq!(resolved_loc.session_name, "prod-box");
     assert_eq!(resolved_loc.endpoint.host, "prod.example.com");
     assert_eq!(resolved_loc.endpoint.username.as_deref(), Some("deploy"));
@@ -364,9 +366,11 @@ async fn connect_describe_linux_and_windows_compat_port_forwards_ssh_uri_exec_an
         .await
         .expect("unforward all must succeed");
     assert_eq!(unforward_rest.details_json["removed"], 2);
-    assert!(mock_transport
-        .active_forwards("prod.example.com", 22)
-        .is_empty());
+    assert!(
+        mock_transport
+            .active_forwards("prod.example.com", 22)
+            .is_empty()
+    );
 
     // 6. Disconnect `prod-box` and verify subsequent exec returns NotFound
     let disc = tool
@@ -630,7 +634,7 @@ async fn host_key_mitm_mismatch_unknown_and_revoked_keys_rejected_fail_closed() 
 
 #[tokio::test]
 async fn capability_and_port_forward_policy_rejects_non_loopback_privileged_ports_and_ungranted_hosts()
-{
+ {
     let tmp = tempfile::tempdir().expect("tempdir");
     let host_key = PresentedHostKey::ed25519_from_raw_32([0x55; 32]);
     let mut kh = KnownHostsStore::new();
@@ -711,7 +715,9 @@ async fn capability_and_port_forward_policy_rejects_non_loopback_privileged_port
                 make_ctx(55),
             )
             .await
-            .expect_err(&format!("unauthorized port forward `{bad_fwd}` must fail closed"));
+            .expect_err(&format!(
+                "unauthorized port forward `{bad_fwd}` must fail closed"
+            ));
         assert!(
             matches!(err, SdkError::CapabilityDenied(_)),
             "expected CapabilityDenied for `{bad_fwd}`, got {err:?}"
@@ -1012,7 +1018,10 @@ fn h8_openssh_builder_emits_dev_null_config_hardening_and_revalidates_known_host
         .iter()
         .position(|a| a == "-F")
         .expect("-F must be emitted");
-    assert_eq!(built.args.get(f_pos + 1).map(String::as_str), Some("/dev/null"));
+    assert_eq!(
+        built.args.get(f_pos + 1).map(String::as_str),
+        Some("/dev/null")
+    );
 
     for required_opt in [
         "-oBatchMode=yes",
@@ -1043,7 +1052,9 @@ fn h8_openssh_builder_emits_dev_null_config_hardening_and_revalidates_known_host
         let bad_builder = OpenSshCommandBuilder::new("/usr/bin/ssh", bad_kh);
         let err = bad_builder
             .build(&endpoint, &AuthMethod::Agent, &[], None, None)
-            .expect_err(&format!("unsafe known_hosts_file `{bad_kh}` must fail closed"));
+            .expect_err(&format!(
+                "unsafe known_hosts_file `{bad_kh}` must fail closed"
+            ));
         assert!(matches!(err, SshError::OptionInjectionBlocked(_)));
     }
 
@@ -1128,7 +1139,7 @@ Host after-match
 
 #[tokio::test]
 async fn m3_percent_decoded_control_and_bidi_uri_rejected_and_remote_cd_grouped_with_home() {
-    use oms_tool_ssh::{parse_ssh_uri, SshError};
+    use oms_tool_ssh::{SshError, parse_ssh_uri};
 
     // 1. Percent-encoded ESC (%1b), newline (%0a), C1 (%c2%85), and Unicode Bidi RLO (%e2%80%ae) MUST fail closed!
     for evil_uri in [
@@ -1138,8 +1149,9 @@ async fn m3_percent_decoded_control_and_bidi_uri_rejected_and_remote_cd_grouped_
         "ssh://prod/var/%e2%80%aetxt",
         "ssh://prod%1b/var/log",
     ] {
-        let err = parse_ssh_uri(evil_uri)
-            .expect_err(&format!("percent-encoded control/bidi URI `{evil_uri}` must fail closed"));
+        let err = parse_ssh_uri(evil_uri).expect_err(&format!(
+            "percent-encoded control/bidi URI `{evil_uri}` must fail closed"
+        ));
         assert!(
             matches!(err, SshError::OptionInjectionBlocked(_)),
             "expected OptionInjectionBlocked for `{evil_uri}`, got {err:?}"
@@ -1212,7 +1224,10 @@ async fn m3_percent_decoded_control_and_bidi_uri_rejected_and_remote_cd_grouped_
 
     let executed = mock_transport.executed_commands();
     assert_eq!(executed.len(), 2);
-    assert_eq!(executed[0].command, "cd -- '/var/log' && ( echo one; echo two )");
+    assert_eq!(
+        executed[0].command,
+        "cd -- '/var/log' && ( echo one; echo two )"
+    );
     assert_eq!(
         executed[1].command,
         "cd -- \"$HOME\"/'app/sub' && ( pwd; ls )"

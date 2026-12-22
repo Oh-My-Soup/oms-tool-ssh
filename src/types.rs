@@ -2,10 +2,11 @@
 //! session descriptions, and error mappings for `oms-tool-ssh`
 //! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, R13, R19, B5, Phase 3).
 
+use std::fmt;
+
 use oms_contracts::SecretHandleId;
 use oms_sdk::SdkError;
 use serde::{Deserialize, Serialize};
-use std::fmt;
 use thiserror::Error;
 
 /// Canonical tool identifier advertised by [`crate::SshTool`].
@@ -321,13 +322,17 @@ pub enum SshError {
     #[error("raw secret or credential leak blocked (R19): {0}")]
     RawSecretRejected(String),
 
-    #[error("UnknownHostKey: host `{host}:{port}` has no pinned entry in verified known_hosts (TOFU disabled; fail-closed)")]
+    #[error(
+        "UnknownHostKey: host `{host}:{port}` has no pinned entry in verified known_hosts (TOFU disabled; fail-closed)"
+    )]
     UnknownHostKey { host: String, port: u16 },
 
     #[error("RevokedHostKey: host `{host}:{port}` matched a @revoked entry in known_hosts")]
     RevokedHostKey { host: String, port: u16 },
 
-    #[error("HostKeyMismatch: MITM or key change detected for `{host}:{port}` (expected {expected:?}, presented {presented})")]
+    #[error(
+        "HostKeyMismatch: MITM or key change detected for `{host}:{port}` (expected {expected:?}, presented {presented})"
+    )]
     HostKeyMismatch {
         host: String,
         port: u16,
