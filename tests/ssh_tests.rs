@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+use async_trait::async_trait;
 use oms_contracts::{
     BranchId, CapabilitySpec, ConnectionEpoch, ContentBlock, ContractSlot, LogicalCallId, ModuleId,
     ModuleManifest, ModuleTransport, MountMode, NetworkProtocol, PublisherId, RedirectPolicy,
@@ -23,8 +24,9 @@ use oms_sdk::{
 use oms_tool_ssh::{
     AuthMethod, ConfigTrustLevel, ConfinedOpenSshTransport, KnownHostsStore, MODULE_ID,
     MockSshTransport, OpenSshCommandBuilder, OpenSshExecutionMode, PresentedHostKey, SSH_TOOL_ID,
-    SshConfigFile, SshEndpoint, SshError, SshExecOutcome, SshHostInfo, SshTool, SshToolConfig,
-    SshTransport, describe_host_info, module_manifest_toml, parse_ssh_uri, resolve_ssh_uri,
+    SshConfigFile, SshEndpoint, SshError, SshExecOutcome, SshHostInfo, SshPortForward, SshTool,
+    SshToolConfig, SshTransport, describe_host_info, module_manifest_toml, parse_ssh_uri,
+    resolve_ssh_uri,
 };
 use oms_wire::{WireDeadlines, WireLimits};
 
@@ -363,7 +365,7 @@ async fn connect_describe_linux_and_windows_compat_port_forwards_ssh_uri_exec_an
     assert_eq!(unforward_rest.details_json["removed"], 2);
     assert_eq!(
         mock_transport.active_forwards("prod.example.com", 22),
-        [] as [oms_tool_ssh::SshPortForward; 0]
+        [] as [SshPortForward; 0]
     );
 
     // 6. Disconnect `prod-box` and verify subsequent exec returns NotFound
@@ -1140,7 +1142,7 @@ Host after-match
     assert!(staging.hostname.is_none());
     assert!(staging.user.is_none());
     assert!(staging.port.is_none());
-    assert_eq!(staging.forwards, [] as [oms_tool_ssh::SshPortForward; 0]);
+    assert_eq!(staging.forwards, [] as [SshPortForward; 0]);
 
     // Subsequent Host block after Match still parses normally!
     let after = cfg.resolve("after-match");
@@ -1662,4 +1664,111 @@ async fn a_command_in_a_directory_can_end_with_a_comment_or_a_here_document() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+}
+
+/// A server that refuses to forward port 9999.
+struct RefusesOneForward(MockSshTransport);
+
+#[async_trait]
+impl SshTransport for RefusesOneForward {
+    async fn fetch_host_key(&self, endpoint: &SshEndpoint) -> Result<PresentedHostKey, SshError> {
+        self.0.fetch_host_key(endpoint).await
+    }
+
+    async fn open_connection(
+        &self,
+        endpoint: &SshEndpoint,
+        auth: &AuthMethod,
+        compat: bool,
+    ) -> Result<SshHostInfo, SshError> {
+        self.0.open_connection(endpoint, auth, compat).await
+    }
+
+    async fn start_forward(
+        &self,
+        endpoint: &SshEndpoint,
+        forward: &SshPortForward,
+    ) -> Result<(), SshError> {
+        if forward.listen_port == 9999 {
+            return Err(SshError::Transport("the port is in use".to_owned()));
+        }
+        self.0.start_forward(endpoint, forward).await
+    }
+
+    async fn stop_forward(
+        &self,
+        endpoint: &SshEndpoint,
+        forward: &SshPortForward,
+    ) -> Result<(), SshError> {
+        self.0.stop_forward(endpoint, forward).await
+    }
+
+    async fn exec_command(
+        &self,
+        endpoint: &SshEndpoint,
+        auth: &AuthMethod,
+        command: &str,
+        timeout: Duration,
+        max_output_bytes: usize,
+        cancel: &mut CancelSignal,
+    ) -> Result<SshExecOutcome, SshError> {
+        self.0
+            .exec_command(endpoint, auth, command, timeout, max_output_bytes, cancel)
+            .await
+    }
+
+    async fn close_connection(&self, endpoint: &SshEndpoint) -> Result<(), SshError> {
+        self.0.close_connection(endpoint).await
+    }
+}
+
+#[tokio::test]
+async fn every_open_port_forward_belongs_to_a_session() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let key = PresentedHostKey::ed25519_from_raw_32([0x56; 32]);
+    let mut known_hosts = KnownHostsStore::new();
+    known_hosts.pin_host_key("h.example", 22, &key);
+    let mock = MockSshTransport::new();
+    mock.register_host("h.example", 22, key, SshHostInfo::linux_bash());
+    let tool = SshTool::new(
+        SshToolConfig::new(tmp.path())
+            .with_known_hosts(known_hosts)
+            .with_transport(Arc::new(RefusesOneForward(mock.clone()))),
+    );
+    let run = async |op: &str, forward: &[&str]| {
+        let args = serde_json::json!({
+            "op": op, "host": "h.example", "name": "box", "forward": forward
+        });
+        tool.execute(
+            make_invocation_with_caps(1, args, vec![tcp_cap("h.example", 22)]),
+            make_ctx(1),
+        )
+        .await
+    };
+    let ports = || -> Vec<u16> {
+        mock.active_forwards("h.example", 22)
+            .iter()
+            .map(|forward| forward.listen_port)
+            .collect()
+    };
+
+    run("connect", &["D:1081", "D:9999"])
+        .await
+        .expect_err("the second forward is refused");
+    assert_eq!(ports(), Vec::<u16>::new(), "there is no session");
+
+    run("connect", &["D:1081"]).await.expect("connect");
+    run("forward", &["D:1082", "D:9999"])
+        .await
+        .expect_err("the second forward is refused");
+    assert_eq!(ports(), [1081]);
+
+    let again = run("connect", &["D:1083"]).await.expect("connect again");
+    assert_eq!(ports(), [1081, 1083]);
+    assert_eq!(
+        again.details_json["sessions"][0]["forwards"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
 }

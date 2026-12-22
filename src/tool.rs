@@ -650,6 +650,41 @@ impl SshTool {
             })
     }
 
+    /// Whether another session uses the connection to the host of `endpoint`.
+    fn has_session_on_host(&self, endpoint: &SshEndpoint) -> bool {
+        self.lock_sessions()
+            .values()
+            .any(|session| session.endpoint.is_same_host(endpoint))
+    }
+
+    /// Start the `requested` forwards that are not in `active` yet, and add them to it. If one fails,
+    /// those that this call started are stopped again, because no session would list them.
+    async fn start_forwards(
+        &self,
+        endpoint: &SshEndpoint,
+        active: &mut Vec<SshPortForward>,
+        requested: &[SshPortForward],
+    ) -> Result<(), SshError> {
+        let already_active = active.len();
+        for forward in requested {
+            if active.contains(forward) {
+                continue;
+            }
+            if let Err(error) = self.config.transport.start_forward(endpoint, forward).await {
+                for started in active.drain(already_active..) {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort cleanup; the error of the start is the one to report"
+                    )]
+                    let _ = self.config.transport.stop_forward(endpoint, &started).await;
+                }
+                return Err(error);
+            }
+            active.push(forward.clone());
+        }
+        Ok(())
+    }
+
     /// `None` for operations that contact no host.
     fn call_target(&self, input: &SshToolInput) -> Result<Option<CallTarget>, SshError> {
         let session_name = match input.op {
@@ -691,6 +726,7 @@ impl SshTool {
         } = self.resolve_connect(input)?;
 
         // Refuse silently rebinding an active session name to a different remote endpoint!
+        let mut forwards = Vec::new();
         {
             let guard = self.lock_sessions();
             if let Some(existing) = guard.get(&session_name) {
@@ -700,6 +736,7 @@ impl SshTool {
                         existing.endpoint.format_address()
                     )));
                 }
+                forwards.clone_from(&existing.forwards);
             }
         }
 
@@ -728,8 +765,18 @@ impl SshTool {
             .await?;
 
         // 5. Establish initial port forwards.
-        for fwd in &initial_forwards {
-            self.config.transport.start_forward(&endpoint, fwd).await?;
+        if let Err(error) = self
+            .start_forwards(&endpoint, &mut forwards, &initial_forwards)
+            .await
+        {
+            if !self.has_session_on_host(&endpoint) {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort cleanup; the error of the forward is the one to report"
+                )]
+                let _ = self.config.transport.close_connection(&endpoint).await;
+            }
+            return Err(error);
         }
 
         let record = ActiveSessionRecord {
@@ -737,7 +784,7 @@ impl SshTool {
             endpoint,
             auth,
             host_info: Some(host_info),
-            forwards: initial_forwards,
+            forwards,
             verified_fingerprint,
         };
         let public_info = record.to_public_info();
@@ -768,16 +815,7 @@ impl SshTool {
         })?;
         let name = validate_session_name(raw_name)?;
 
-        let (removed, host_in_use) = {
-            let mut sessions = self.lock_sessions();
-            let removed = sessions.remove(&name);
-            let host_in_use = removed.as_ref().is_some_and(|closed| {
-                sessions
-                    .values()
-                    .any(|other| other.endpoint.is_same_host(&closed.endpoint))
-            });
-            (removed, host_in_use)
-        };
+        let removed = self.lock_sessions().remove(&name);
 
         let Some(record) = removed else {
             return Err(SshError::NotFound(format!(
@@ -796,7 +834,7 @@ impl SshTool {
                 .stop_forward(&record.endpoint, fwd)
                 .await;
         }
-        if !host_in_use {
+        if !self.has_session_on_host(&record.endpoint) {
             self.config
                 .transport
                 .close_connection(&record.endpoint)
@@ -898,6 +936,10 @@ impl SshTool {
         }
 
         let (endpoint, auth) = self.open_session(&target_name)?;
+        let mut forwards = self
+            .lock_sessions()
+            .get(&target_name)
+            .map_or_default(|session| session.forwards.clone());
 
         self.enforce_endpoint_capabilities(&endpoint, &auth, &invocation.granted_capabilities)?;
         for fwd in &requested {
@@ -912,20 +954,15 @@ impl SshTool {
         // Re-verify host-key pinning fail-closed before opening new tunnels.
         let _ = self.verify_endpoint_host_key(&endpoint).await?;
 
-        for fwd in &requested {
-            self.config.transport.start_forward(&endpoint, fwd).await?;
-        }
+        self.start_forwards(&endpoint, &mut forwards, &requested)
+            .await?;
 
         let public_info = {
             let mut guard = self.lock_sessions();
             let rec = guard.get_mut(&target_name).ok_or_else(|| {
                 SshError::NotFound(format!("SSH session `{target_name}` closed concurrently"))
             })?;
-            for fwd in &requested {
-                if !rec.forwards.contains(fwd) {
-                    rec.forwards.push(fwd.clone());
-                }
-            }
+            rec.forwards = forwards;
             rec.to_public_info()
         };
 
