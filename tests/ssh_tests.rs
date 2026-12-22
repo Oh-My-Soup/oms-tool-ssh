@@ -969,11 +969,11 @@ async fn confined_protobuf_stdio_rpc_server_roundtrip() {
 }
 
 // ============================================================================
-// Security Regression Tests (H8, H9, L2, M3)
+// Command line, ssh_config blocks and URIs
 // ============================================================================
 
 #[test]
-fn h8_openssh_builder_ignores_config_files_and_revalidates_known_hosts_and_forwards() {
+fn openssh_builder_ignores_config_files_and_revalidates_known_hosts_and_forwards() {
     use oms_tool_ssh::{SshError, SshForwardType, SshPortForward};
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1075,7 +1075,7 @@ fn h8_openssh_builder_ignores_config_files_and_revalidates_known_hosts_and_forwa
 }
 
 #[test]
-fn h9_and_l2_match_block_never_leaks_into_preceding_host_and_multiquoted_values_parse_cleanly() {
+fn match_block_never_leaks_into_preceding_host_and_multiquoted_values_parse_cleanly() {
     let cfg_text = r#"
 Host "prod-a" "prod-b"
     HostName prod.example.com
@@ -1098,18 +1098,18 @@ Host after-match
     let cfg = SshConfigFile::parse(cfg_text, ConfigTrustLevel::TrustedUser)
         .expect("TrustedUser ssh_config must parse cleanly");
 
-    // Multi-quoted Host patterns ("prod-a" "prod-b") both resolve properly (L2)
+    // Multi-quoted Host patterns ("prod-a" "prod-b") both resolve properly
     for alias in ["prod-a", "prod-b"] {
         let resolved = cfg.resolve(alias);
         assert_eq!(resolved.hostname.as_deref(), Some("prod.example.com"));
         assert_eq!(resolved.user.as_deref(), Some("deploy"));
         assert_eq!(resolved.port, Some(2200));
-        // Multi-quoted LocalForward parsed AND Match block's LocalForward did NOT leak into prod (H9)!
+        // Multi-quoted LocalForward parsed AND Match block's LocalForward did NOT leak into prod!
         assert_eq!(resolved.forwards.len(), 1);
         assert_eq!(resolved.forwards[0].listen_port, 8080);
     }
 
-    // Preceding Host block did NOT inherit Match block's directives (H9)
+    // Preceding Host block did NOT inherit Match block's directives
     let staging = cfg.resolve("staging");
     assert!(staging.hostname.is_none());
     assert!(staging.user.is_none());
@@ -1124,7 +1124,7 @@ Host after-match
 }
 
 #[tokio::test]
-async fn m3_percent_decoded_control_and_bidi_uri_rejected_and_remote_cd_grouped_with_home() {
+async fn percent_decoded_control_and_bidi_uri_rejected_and_remote_cd_grouped_with_home() {
     use oms_tool_ssh::{SshError, parse_ssh_uri};
 
     // 1. Percent-encoded ESC (%1b), newline (%0a), C1 (%c2%85), and Unicode Bidi RLO (%e2%80%ae) MUST fail closed!
