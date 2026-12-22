@@ -5,7 +5,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::types::{DEFAULT_SSH_PORT, SshError};
+use crate::{endpoint::DEFAULT_SSH_PORT, error::SshError, host_glob::host_glob_matches};
 
 /// Supported SSH host-key algorithms for `known_hosts` pinning.
 pub const SUPPORTED_HOST_KEY_ALGORITHMS: &[&str] = &[
@@ -381,15 +381,15 @@ fn known_host_patterns_match(patterns: &[String], host: &str, port: u16, revoked
     let mut positive = false;
     for pat in patterns {
         let neg = pat.starts_with('!');
-        let host_glob = pat.strip_prefix('!').unwrap_or(pat).to_ascii_lowercase();
+        let host_glob = pat.strip_prefix('!').unwrap_or(pat);
 
         let is_match = if revoked {
-            simple_host_glob(&host_glob, &bracketed_with_port)
-                || (port == DEFAULT_SSH_PORT && simple_host_glob(&host_glob, &bare))
+            host_glob_matches(host_glob, &bracketed_with_port)
+                || (port == DEFAULT_SSH_PORT && host_glob_matches(host_glob, &bare))
         } else if host_glob.starts_with('[') && host_glob.contains("]:") {
-            host_glob == bracketed_with_port
+            host_glob.eq_ignore_ascii_case(&bracketed_with_port)
         } else if port == DEFAULT_SSH_PORT {
-            simple_host_glob(&host_glob, &bare)
+            host_glob_matches(host_glob, &bare)
         } else {
             false
         };
@@ -402,35 +402,4 @@ fn known_host_patterns_match(patterns: &[String], host: &str, port: u16, revoked
         }
     }
     positive
-}
-
-fn simple_host_glob(pattern: &str, text: &str) -> bool {
-    if !pattern.contains('*') && !pattern.contains('?') {
-        return pattern == text;
-    }
-    let pattern_chars: Vec<char> = pattern.chars().collect();
-    let text_chars: Vec<char> = text.chars().collect();
-    let (mut pattern_idx, mut text_idx, mut last_star, mut retry_from) =
-        (0usize, 0usize, None, 0usize);
-    while let Some(actual) = text_chars.get(text_idx) {
-        let expected = pattern_chars.get(pattern_idx);
-        if expected == Some(&'?') || expected == Some(actual) {
-            pattern_idx += 1;
-            text_idx += 1;
-        } else if expected == Some(&'*') {
-            last_star = Some(pattern_idx);
-            pattern_idx += 1;
-            retry_from = text_idx;
-        } else if let Some(star_idx) = last_star {
-            pattern_idx = star_idx + 1;
-            retry_from += 1;
-            text_idx = retry_from;
-        } else {
-            return false;
-        }
-    }
-    while pattern_chars.get(pattern_idx) == Some(&'*') {
-        pattern_idx += 1;
-    }
-    pattern_idx == pattern_chars.len()
 }

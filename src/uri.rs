@@ -6,12 +6,13 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    endpoint::{DEFAULT_SSH_PORT, SshEndpoint},
+    error::SshError,
     security::{
         parse_port_str, parse_ssh_destination, validate_no_control_chars, validate_session_name,
         validate_ssh_host, validate_ssh_user,
     },
     ssh_config::SshConfigFile,
-    types::{DEFAULT_SSH_PORT, SshEndpoint, SshError},
 };
 
 /// Parsed syntax of an `ssh://` URI or single-hop `/ssh:` TRAMP path.

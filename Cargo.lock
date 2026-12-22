@@ -273,7 +273,6 @@ dependencies = [
  "oms-contracts",
  "oms-wire",
  "serde",
- "serde_json",
  "thiserror",
  "tokio",
 ]
@@ -289,7 +288,6 @@ dependencies = [
  "oms-contracts",
  "oms-sdk",
  "oms-wire",
- "semver",
  "serde",
  "serde_json",
  "sha2",

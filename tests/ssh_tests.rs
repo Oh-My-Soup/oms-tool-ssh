@@ -11,16 +11,14 @@ use std::{
     time::Duration,
 };
 
-use async_trait::async_trait;
 use oms_contracts::{
     BranchId, CapabilitySpec, ConnectionEpoch, ContentBlock, ContractSlot, LogicalCallId, ModuleId,
     ModuleManifest, ModuleTransport, MountMode, NetworkProtocol, PublisherId, RedirectPolicy,
     SecretHandleId, SessionId, SpeculationClass, ToolInvocation, TrustClass, TurnId,
 };
 use oms_sdk::{
-    CancelSignal, HostCapProxy, HostFsListRequest, HostFsListResponse, HostFsReadRequest,
-    HostFsReadResponse, ProgressReporter, RpcToolClient, SdkError, Tool, ToolExecutionContext,
-    default_handshake_info,
+    CancelSignal, DenyAllHostCapProxy, ProgressReporter, RpcToolClient, SdkError, Tool,
+    ToolExecutionContext, default_handshake_info,
 };
 use oms_tool_ssh::{
     AuthMethod, ConfigTrustLevel, ConfinedOpenSshTransport, KnownHostsStore, MODULE_ID,
@@ -29,19 +27,6 @@ use oms_tool_ssh::{
     SshTransport, describe_host_info, module_manifest_toml, parse_ssh_uri, resolve_ssh_uri,
 };
 use oms_wire::{WireDeadlines, WireLimits};
-
-struct NoopHostProxy;
-
-#[async_trait]
-impl HostCapProxy for NoopHostProxy {
-    async fn fs_read(&self, _req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
-        Err(SdkError::CapabilityDenied("unused in ssh test".into()))
-    }
-
-    async fn fs_list(&self, _req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
-        Err(SdkError::CapabilityDenied("unused in ssh test".into()))
-    }
-}
 
 fn tcp_cap(host: &str, port: u16) -> CapabilitySpec {
     CapabilitySpec::NetworkConnect {
@@ -70,7 +55,7 @@ fn make_invocation_with_caps(
 
 fn make_ctx(call_id: u64) -> ToolExecutionContext {
     ToolExecutionContext {
-        host_caps: Arc::new(NoopHostProxy),
+        host_caps: Arc::new(DenyAllHostCapProxy::new("unused in ssh test")),
         progress: ProgressReporter::noop(LogicalCallId::new(call_id)),
         cancel: CancelSignal::never(),
     }
@@ -910,7 +895,7 @@ async fn confined_protobuf_stdio_rpc_server_roundtrip() {
         &mut child,
         ConnectionEpoch::new(9),
         host_info,
-        Arc::new(NoopHostProxy),
+        Arc::new(DenyAllHostCapProxy::new("unused in ssh test")),
         limits,
         WireDeadlines::default(),
     )

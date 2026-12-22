@@ -17,29 +17,71 @@ use oms_contracts::{
     ResourceHandleId, SchedulingClass, SecretHandleId, SpeculationClass, ToolDescriptor,
     ToolInvocation, ToolOutput,
 };
-use oms_sdk::{SdkError, Tool, ToolExecutionContext};
+use oms_sdk::{SdkError, Tool, ToolExecutionContext, is_bidi_control};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    auth::AuthMethod,
+    endpoint::{DEFAULT_SSH_PORT, SshEndpoint},
+    error::SshError,
+    host_info::SshHostInfo,
     known_hosts::KnownHostsStore,
     security::{
-        PortForwardPolicy, StructuredForwardInput, enforce_port_forward_policy,
-        parse_port_forward_str, parse_port_forward_structured, parse_ssh_destination,
-        validate_no_control_chars, validate_session_name, validate_ssh_host, validate_ssh_user,
-        verify_network_connect_capability, verify_secret_use_capability,
+        PortForwardPolicy, SshForwardType, SshPortForward, StructuredForwardInput,
+        enforce_port_forward_policy, parse_port_forward_str, parse_port_forward_structured,
+        parse_ssh_destination, validate_no_control_chars, validate_session_name, validate_ssh_host,
+        validate_ssh_user, verify_network_connect_capability, verify_secret_use_capability,
     },
+    session_info::{SshSessionInfo, describe_session},
     ssh_config::SshConfigFile,
     transport::{
         ConfinedOpenSshTransport, OpenSshCommandBuilder, OpenSshExecutionMode, SshTransport,
     },
-    types::{
-        AuthMethod, DEFAULT_EXEC_TIMEOUT_MS, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_SSH_PORT,
-        MAX_EXEC_TIMEOUT_MS, MAX_OUTPUT_BYTES_CAP, OPENSSH_CLIENT_HANDLE, SSH_TOOL_ID, SshEndpoint,
-        SshError, SshForwardType, SshHostInfo, SshOp, SshPortForward, SshSessionInfo,
-        describe_session,
-    },
     uri::resolve_ssh_uri,
 };
+
+/// Canonical tool identifier advertised by [`SshTool`].
+pub const SSH_TOOL_ID: &str = "ssh";
+
+/// Opaque program handle representing the confined OpenSSH `ssh` client binary.
+pub const OPENSSH_CLIENT_HANDLE: &str = "openssh-client";
+
+/// Default remote command execution timeout in milliseconds (30 seconds).
+pub const DEFAULT_EXEC_TIMEOUT_MS: u64 = 30_000;
+
+/// Maximum remote command execution timeout in milliseconds (5 minutes).
+pub const MAX_EXEC_TIMEOUT_MS: u64 = 300_000;
+
+/// Default combined stdout/stderr capture limit in bytes (64 KiB).
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 64 * 1024;
+
+/// Hard upper bound on combined stdout/stderr capture in bytes (512 KiB).
+pub const MAX_OUTPUT_BYTES_CAP: usize = 512 * 1024;
+
+/// Operations supported by [`SshTool`] (`op` field).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SshOp {
+    Connect,
+    Disconnect,
+    List,
+    Forward,
+    Unforward,
+    Exec,
+}
+
+impl SshOp {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Connect => "connect",
+            Self::Disconnect => "disconnect",
+            Self::List => "list",
+            Self::Forward => "forward",
+            Self::Unforward => "unforward",
+            Self::Exec => "exec",
+        }
+    }
+}
 
 /// Configuration for [`SshTool`].
 #[derive(Clone)]
@@ -809,18 +851,10 @@ impl SshTool {
         // Reject NUL, raw ESC, non-whitespace C0/C1 controls, and Unicode bidi overrides in remote commands.
         for ch in raw_cmd.chars() {
             let cp = ch as u32;
-            let is_bidi = matches!(
-                ch,
-                '\u{061C}'
-                    | '\u{200E}'
-                    | '\u{200F}'
-                    | '\u{202A}'..='\u{202E}'
-                    | '\u{2066}'..='\u{2069}'
-            );
             let is_disallowed_ctrl = (cp < 0x20 && !matches!(ch, '\t' | '\n' | '\r'))
                 || cp == 0x7f
                 || (0x80..=0x9f).contains(&cp);
-            if ch == '\0' || ch == '\x1b' || is_bidi || is_disallowed_ctrl {
+            if ch == '\0' || ch == '\x1b' || is_bidi_control(ch) || is_disallowed_ctrl {
                 return Err(SshError::OptionInjectionBlocked(format!(
                     "remote SSH command contains forbidden control character U+{cp:04X}"
                 )));

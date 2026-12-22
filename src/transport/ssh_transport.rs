@@ -1,0 +1,66 @@
+//! Pluggable SSH client boundary and the outcome of a remote command.
+
+use std::time::Duration;
+
+use async_trait::async_trait;
+use oms_sdk::CancelSignal;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    auth::AuthMethod, endpoint::SshEndpoint, error::SshError, host_info::SshHostInfo,
+    known_hosts::PresentedHostKey, security::SshPortForward,
+};
+
+/// Outcome of a remote command executed over [`crate::SshTransport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshExecOutcome {
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+    pub truncated: bool,
+}
+
+/// Pluggable async SSH client transport boundary.
+#[async_trait]
+pub trait SshTransport: Send + Sync {
+    /// Retrieve the remote server's presented host public key for mandatory `known_hosts`
+    /// SHA-256 fingerprint verification prior to authentication or command execution.
+    async fn fetch_host_key(&self, endpoint: &SshEndpoint) -> Result<PresentedHostKey, SshError>;
+
+    /// Establish/verify an SSH session and return probed remote OS/shell metadata.
+    async fn open_connection(
+        &self,
+        endpoint: &SshEndpoint,
+        auth: &AuthMethod,
+        compat: bool,
+    ) -> Result<SshHostInfo, SshError>;
+
+    /// Start an authorized port-forward tunnel (`-L`, `-R`, or `-D`) on `endpoint`.
+    async fn start_forward(
+        &self,
+        endpoint: &SshEndpoint,
+        forward: &SshPortForward,
+    ) -> Result<(), SshError>;
+
+    /// Stop an active port-forward tunnel on `endpoint`.
+    async fn stop_forward(
+        &self,
+        endpoint: &SshEndpoint,
+        forward: &SshPortForward,
+    ) -> Result<(), SshError>;
+
+    /// Execute a bounded remote command over an established SSH session.
+    async fn exec_command(
+        &self,
+        endpoint: &SshEndpoint,
+        auth: &AuthMethod,
+        command: &str,
+        timeout: Duration,
+        max_output_bytes: usize,
+        cancel: &mut CancelSignal,
+    ) -> Result<SshExecOutcome, SshError>;
+
+    /// Tear down the SSH connection and all associated tunnels for `endpoint`.
+    async fn close_connection(&self, endpoint: &SshEndpoint) -> Result<(), SshError>;
+}

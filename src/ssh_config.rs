@@ -8,11 +8,12 @@ use oms_contracts::SecretHandleId;
 use sha2::{Digest, Sha256};
 
 use crate::{
+    error::SshError,
+    host_glob::host_glob_matches,
     security::{
-        parse_port_forward_str, parse_port_str, validate_no_control_chars, validate_ssh_host,
-        validate_ssh_user,
+        SshForwardType, SshPortForward, parse_port_forward_str, parse_port_str,
+        validate_no_control_chars, validate_ssh_host, validate_ssh_user,
     },
-    types::{SshError, SshForwardType, SshPortForward},
 };
 
 /// Trust provenance of an OpenSSH configuration file.
@@ -466,45 +467,12 @@ fn host_patterns_match(patterns: &[String], candidate: &str) -> bool {
     let mut matched_positive = false;
     for pat in patterns {
         if let Some(neg) = pat.strip_prefix('!') {
-            if wildcard_match(neg, candidate) {
+            if host_glob_matches(neg, candidate) {
                 return false;
             }
-        } else if wildcard_match(pat, candidate) {
+        } else if host_glob_matches(pat, candidate) {
             matched_positive = true;
         }
     }
     matched_positive
-}
-
-fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let pattern_chars: Vec<char> = pattern.chars().map(|ch| ch.to_ascii_lowercase()).collect();
-    let text_chars: Vec<char> = text.chars().map(|ch| ch.to_ascii_lowercase()).collect();
-
-    let mut pattern_idx = 0usize;
-    let mut text_idx = 0usize;
-    let mut last_star: Option<usize> = None;
-    let mut retry_from = 0usize;
-
-    while let Some(actual) = text_chars.get(text_idx) {
-        let expected = pattern_chars.get(pattern_idx);
-        if expected == Some(&'?') || expected == Some(actual) {
-            pattern_idx += 1;
-            text_idx += 1;
-        } else if expected == Some(&'*') {
-            last_star = Some(pattern_idx);
-            pattern_idx += 1;
-            retry_from = text_idx;
-        } else if let Some(star_idx) = last_star {
-            pattern_idx = star_idx + 1;
-            retry_from += 1;
-            text_idx = retry_from;
-        } else {
-            return false;
-        }
-    }
-
-    while pattern_chars.get(pattern_idx) == Some(&'*') {
-        pattern_idx += 1;
-    }
-    pattern_idx == pattern_chars.len()
 }

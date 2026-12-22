@@ -7,9 +7,10 @@
     reason = "startup and exit diagnostics go to stderr; stdout carries only RPC frames"
 )]
 
-use std::{env, path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
+use std::{env, path::PathBuf, process::ExitCode, sync::Arc};
 
 use oms_contracts::ConnectionEpoch;
+use oms_sdk::{parse_connection_epoch, run_stdio_server};
 use oms_tool_ssh::{
     ConfigTrustLevel, ConfinedOpenSshTransport, KnownHostsStore, OpenSshCommandBuilder,
     OpenSshExecutionMode, SshConfigFile, SshToolConfig, serve_tool_stdio,
@@ -39,9 +40,9 @@ where
             let val = iter
                 .next()
                 .ok_or_else(|| "missing value for --connection-epoch".to_owned())?;
-            connection_epoch = parse_epoch(&val)?;
+            connection_epoch = parse_connection_epoch(&val)?;
         } else if let Some(val) = arg.strip_prefix("--connection-epoch=") {
-            connection_epoch = parse_epoch(val)?;
+            connection_epoch = parse_connection_epoch(val)?;
         } else if arg == "--workspace-dir" {
             let val = iter
                 .next()
@@ -83,16 +84,6 @@ where
         ssh_config_path,
         confined,
     })
-}
-
-fn parse_epoch(raw: &str) -> Result<ConnectionEpoch, String> {
-    let val: u64 = raw
-        .parse()
-        .map_err(|error| format!("invalid --connection-epoch `{raw}`: {error}"))?;
-    if val == 0 {
-        return Err("--connection-epoch must be >= 1".to_owned());
-    }
-    Ok(ConnectionEpoch::new(val))
 }
 
 fn main() -> ExitCode {
@@ -169,25 +160,8 @@ fn main() -> ExitCode {
         }
     }
 
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(err) => {
-            eprintln!("oms-tool-ssh: failed to build Tokio runtime: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let result = rt.block_on(serve_tool_stdio(config, opts.connection_epoch));
-    rt.shutdown_timeout(Duration::from_millis(250));
-
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("oms-tool-ssh: RPC server exited with error: {err}");
-            ExitCode::FAILURE
-        }
-    }
+    run_stdio_server(
+        "oms-tool-ssh",
+        serve_tool_stdio(config, opts.connection_epoch),
+    )
 }

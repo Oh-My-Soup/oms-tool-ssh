@@ -23,16 +23,25 @@
 
 #![forbid(unsafe_code)]
 
+mod auth;
+mod endpoint;
+mod error;
+mod host_glob;
+mod host_info;
 pub mod known_hosts;
 pub mod security;
+mod session_info;
 pub mod ssh_config;
 pub mod tool;
 pub mod transport;
-pub mod types;
 pub mod uri;
 
 use std::sync::Arc;
 
+pub use auth::AuthMethod;
+pub use endpoint::{DEFAULT_SSH_PORT, SshEndpoint};
+pub use error::SshError;
+pub use host_info::{SshHostInfo, describe_host_info};
 pub use known_hosts::{
     KnownHostsStore, PresentedHostKey, SUPPORTED_HOST_KEY_ALGORITHMS, VerifiedHostKey,
     compute_openssh_sha256_fingerprint,
@@ -42,24 +51,23 @@ pub use oms_sdk::Tool as ToolExecutor;
 use oms_sdk::{RpcToolServer, SdkError, default_handshake_info};
 use oms_wire::{WireLimits, proto::HandshakeInfo};
 pub use security::{
-    ParsedDestination, PortForwardPolicy, StructuredForwardInput, enforce_port_forward_policy,
-    is_loopback_host, parse_port_forward_str, parse_port_forward_structured, parse_ssh_destination,
-    validate_no_control_chars, validate_session_name, validate_ssh_host, validate_ssh_user,
-    verify_network_connect_capability, verify_secret_use_capability,
+    MAX_SESSION_NAME_LEN, ParsedDestination, PortForwardPolicy, SshForwardType, SshPortForward,
+    StructuredForwardInput, enforce_port_forward_policy, is_loopback_host, parse_port_forward_str,
+    parse_port_forward_structured, parse_ssh_destination, validate_no_control_chars,
+    validate_session_name, validate_ssh_host, validate_ssh_user, verify_network_connect_capability,
+    verify_secret_use_capability,
 };
+pub use session_info::{SshSessionInfo, describe_session};
 pub use ssh_config::{
     ConfigTrustLevel, ResolvedHostConfig, SshConfigFile, derive_opaque_identity_handle,
 };
-pub use tool::{SshTool, SshToolConfig};
+pub use tool::{
+    DEFAULT_EXEC_TIMEOUT_MS, DEFAULT_MAX_OUTPUT_BYTES, MAX_EXEC_TIMEOUT_MS, MAX_OUTPUT_BYTES_CAP,
+    OPENSSH_CLIENT_HANDLE, SSH_TOOL_ID, SshOp, SshTool, SshToolConfig,
+};
 pub use transport::{
     BuiltOpenSshCommand, ConfinedOpenSshTransport, MockSshTransport, OpenSshCommandBuilder,
-    OpenSshExecutionMode, RecordedSshExec, SshTransport,
-};
-pub use types::{
-    AuthMethod, DEFAULT_EXEC_TIMEOUT_MS, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_SSH_PORT,
-    MAX_EXEC_TIMEOUT_MS, MAX_OUTPUT_BYTES_CAP, MAX_SESSION_NAME_LEN, OPENSSH_CLIENT_HANDLE,
-    SSH_TOOL_ID, SshEndpoint, SshError, SshExecOutcome, SshForwardType, SshHostInfo, SshOp,
-    SshPortForward, SshSessionInfo, describe_host_info, describe_session,
+    OpenSshExecutionMode, RecordedSshExec, SshExecOutcome, SshTransport,
 };
 pub use uri::{ParsedSshUri, ResolvedSshLocation, parse_ssh_uri, resolve_ssh_uri};
 

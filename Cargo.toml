@@ -11,7 +11,7 @@ description = "SSH session and remote command tool for OMS"
 async-trait = "0.1"
 base64 = "0.22"
 hex = "0.4"
-oms-confinement = { path = "../oms-engine/crates/oms-confinement" }
+oms-confinement = { path = "../oms-platform/crates/oms-confinement" }
 oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
 oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
 oms-wire = { path = "../oms-contracts/crates/oms-wire" }
@@ -19,21 +19,19 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"
 tokio = { version = "1", features = [
     "io-std",
     "io-util",
     "macros",
-    "net",
     "process",
     "rt",
     "rt-multi-thread",
     "sync",
     "time",
 ] }
-
-[dev-dependencies]
-semver = "1"
-tempfile = "3"
 
 [lints.rust]
 unreachable_pub = "warn"
