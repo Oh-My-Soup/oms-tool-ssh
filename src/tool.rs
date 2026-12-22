@@ -76,6 +76,14 @@ impl fmt::Debug for ActiveSessionRecord {
 }
 
 impl ActiveSessionRecord {
+    fn add_forwards(&mut self, started: &[SshPortForward]) {
+        for forward in started {
+            if !self.forwards.contains(forward) {
+                self.forwards.push(forward.clone());
+            }
+        }
+    }
+
     fn to_public_info(&self) -> SshSessionInfo {
         SshSessionInfo {
             name: self.name.clone(),
@@ -364,39 +372,49 @@ impl SshTool {
             })
     }
 
-    /// Whether another session uses the connection to the host of `endpoint`.
-    fn has_session_on_host(&self, endpoint: &SshEndpoint) -> bool {
-        self.lock_sessions()
+    /// Close the connection to the host of `endpoint`, unless a session uses it.
+    async fn close_unused_connection(&self, endpoint: &SshEndpoint) -> Result<(), SshError> {
+        let in_use = self
+            .lock_sessions()
             .values()
-            .any(|session| session.endpoint.is_same_host(endpoint))
+            .any(|session| session.endpoint.is_same_host(endpoint));
+        if in_use {
+            return Ok(());
+        }
+        self.config.transport.close_connection(endpoint).await
     }
 
-    /// Start the `requested` forwards that are not in `active` yet, and add them to it. If one fails,
+    /// Start the `requested` forwards that are not `active` yet, and return them. If one fails,
     /// those that this call started are stopped again, because no session would list them.
     async fn start_forwards(
         &self,
         endpoint: &SshEndpoint,
-        active: &mut Vec<SshPortForward>,
+        active: &[SshPortForward],
         requested: &[SshPortForward],
-    ) -> Result<(), SshError> {
-        let already_active = active.len();
+    ) -> Result<Vec<SshPortForward>, SshError> {
+        let mut started = Vec::new();
         for forward in requested {
-            if active.contains(forward) {
+            if active.contains(forward) || started.contains(forward) {
                 continue;
             }
             if let Err(error) = self.config.transport.start_forward(endpoint, forward).await {
-                for started in active.drain(already_active..) {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort cleanup; the error of the start is the one to report"
-                    )]
-                    let _ = self.config.transport.stop_forward(endpoint, &started).await;
-                }
+                self.stop_forwards(endpoint, &started).await;
                 return Err(error);
             }
-            active.push(forward.clone());
+            started.push(forward.clone());
         }
-        Ok(())
+        Ok(started)
+    }
+
+    /// Stop forwards that no session lists. One that fails to stop must not keep the others open.
+    async fn stop_forwards(&self, endpoint: &SshEndpoint, forwards: &[SshPortForward]) {
+        for forward in forwards {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best effort; closing the connection ends every forward"
+            )]
+            let _ = self.config.transport.stop_forward(endpoint, forward).await;
+        }
     }
 
     /// `None` for operations that contact no host.
@@ -440,7 +458,7 @@ impl SshTool {
         } = self.resolve_connect(input)?;
 
         // Refuse silently rebinding an active session name to a different remote endpoint!
-        let mut forwards = Vec::new();
+        let mut active_forwards = Vec::new();
         {
             let guard = self.lock_sessions();
             if let Some(existing) = guard.get(&session_name) {
@@ -450,7 +468,7 @@ impl SshTool {
                         existing.endpoint.format_address()
                     )));
                 }
-                forwards.clone_from(&existing.forwards);
+                active_forwards.clone_from(&existing.forwards);
             }
         }
 
@@ -479,31 +497,40 @@ impl SshTool {
             .await?;
 
         // 5. Establish initial port forwards.
-        if let Err(error) = self
-            .start_forwards(&endpoint, &mut forwards, &initial_forwards)
+        let started = match self
+            .start_forwards(&endpoint, &active_forwards, &initial_forwards)
             .await
         {
-            if !self.has_session_on_host(&endpoint) {
+            Ok(started) => started,
+            Err(error) => {
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "best-effort cleanup; the error of the forward is the one to report"
                 )]
-                let _ = self.config.transport.close_connection(&endpoint).await;
+                let _ = self.close_unused_connection(&endpoint).await;
+                return Err(error);
             }
-            return Err(error);
-        }
+        };
 
-        let record = ActiveSessionRecord {
+        let mut record = ActiveSessionRecord {
             name: session_name.clone(),
             endpoint,
             auth,
             host_info: Some(host_info),
-            forwards,
+            forwards: Vec::new(),
             verified_fingerprint,
         };
-        let public_info = record.to_public_info();
-
-        self.lock_sessions().insert(session_name.clone(), record);
+        let public_info = {
+            let mut sessions = self.lock_sessions();
+            // Another call can have changed the forwards of the session in the meantime.
+            if let Some(existing) = sessions.remove(&session_name) {
+                record.forwards = existing.forwards;
+            }
+            record.add_forwards(&started);
+            let public_info = record.to_public_info();
+            sessions.insert(session_name, record);
+            public_info
+        };
 
         let text = format!(
             "Connected: {}\nRun commands with op=\"exec\" name=\"{}\"; reference remote paths with ssh://{}/<absolute-path>.",
@@ -537,23 +564,8 @@ impl SshTool {
             )));
         };
 
-        for fwd in &record.forwards {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "a tunnel that fails to stop must not prevent `close_connection`, which tears down all tunnels"
-            )]
-            let _ = self
-                .config
-                .transport
-                .stop_forward(&record.endpoint, fwd)
-                .await;
-        }
-        if !self.has_session_on_host(&record.endpoint) {
-            self.config
-                .transport
-                .close_connection(&record.endpoint)
-                .await?;
-        }
+        self.stop_forwards(&record.endpoint, &record.forwards).await;
+        self.close_unused_connection(&record.endpoint).await?;
 
         let text = format!("Disconnected \"{name}\" and forgot its credentials.");
         Ok(ToolOutput {
@@ -650,7 +662,7 @@ impl SshTool {
         }
 
         let (endpoint, auth) = self.open_session(&target_name)?;
-        let mut forwards = self
+        let active_forwards = self
             .lock_sessions()
             .get(&target_name)
             .map_or_default(|session| session.forwards.clone());
@@ -668,16 +680,24 @@ impl SshTool {
         // Re-verify host-key pinning fail-closed before opening new tunnels.
         let _ = self.verify_endpoint_host_key(&endpoint).await?;
 
-        self.start_forwards(&endpoint, &mut forwards, &requested)
+        let started = self
+            .start_forwards(&endpoint, &active_forwards, &requested)
             .await?;
 
-        let public_info = {
-            let mut guard = self.lock_sessions();
-            let rec = guard.get_mut(&target_name).ok_or_else(|| {
-                SshError::NotFound(format!("SSH session `{target_name}` closed concurrently"))
-            })?;
-            rec.forwards = forwards;
-            rec.to_public_info()
+        let updated = self.lock_sessions().get_mut(&target_name).map(|session| {
+            session.add_forwards(&started);
+            session.to_public_info()
+        });
+        let Some(public_info) = updated else {
+            self.stop_forwards(&endpoint, &started).await;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort cleanup; the caller has to know that the session is gone"
+            )]
+            let _ = self.close_unused_connection(&endpoint).await;
+            return Err(SshError::NotFound(format!(
+                "SSH session `{target_name}` closed concurrently"
+            )));
         };
 
         let specs = requested

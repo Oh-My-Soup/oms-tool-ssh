@@ -1692,6 +1692,8 @@ impl SshTransport for RefusesOneForward {
         if forward.listen_port == 9999 {
             return Err(SshError::Transport("the port is in use".to_owned()));
         }
+        // Let a call that runs at the same time go on.
+        tokio::task::yield_now().await;
         self.0.start_forward(endpoint, forward).await
     }
 
@@ -1771,4 +1773,20 @@ async fn every_open_port_forward_belongs_to_a_session() {
             .map(Vec::len),
         Some(2)
     );
+
+    let (one, other) = tokio::join!(run("forward", &["D:1084"]), run("forward", &["D:1085"]));
+    one.expect("forward");
+    other.expect("another forward at the same time");
+    let listed = run("list", &[]).await.expect("list");
+    assert_eq!(
+        listed.details_json["sessions"][0]["forwards"]
+            .as_array()
+            .map(Vec::len),
+        Some(ports().len())
+    );
+
+    let (late, closed) = tokio::join!(run("forward", &["D:1086"]), run("disconnect", &[]));
+    closed.expect("disconnect");
+    late.expect_err("the session was closed before the forward was open");
+    assert_eq!(ports(), Vec::<u16>::new(), "there is no session");
 }
