@@ -1,0 +1,164 @@
+//! Configuration of the SSH tool and its limits.
+
+use std::{fmt, path::PathBuf, sync::Arc};
+
+use crate::{
+    known_hosts::KnownHostsStore,
+    security::PortForwardPolicy,
+    ssh_config::SshConfigFile,
+    transport::{
+        ConfinedOpenSshTransport, OpenSshCommandBuilder, OpenSshExecutionMode, SshTransport,
+        installed_client::default_agent,
+    },
+};
+
+/// Default remote command execution timeout in milliseconds (30 seconds).
+pub const DEFAULT_EXEC_TIMEOUT_MS: u64 = 30_000;
+
+/// Maximum remote command execution timeout in milliseconds (5 minutes).
+pub const MAX_EXEC_TIMEOUT_MS: u64 = 300_000;
+
+/// Default combined stdout/stderr capture limit in bytes (64 KiB).
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 64 * 1024;
+
+/// Hard upper bound on combined stdout/stderr capture in bytes (512 KiB).
+pub const MAX_OUTPUT_BYTES_CAP: usize = 512 * 1024;
+
+/// Configuration for [`SshTool`](super::SshTool).
+#[derive(Clone)]
+pub struct SshToolConfig {
+    /// Authorized workspace directory.
+    pub workspace_dir: PathBuf,
+    /// Mandatory verified `known_hosts` store (empty store rejects all hosts fail-closed!).
+    pub known_hosts: Arc<KnownHostsStore>,
+    /// File that is read on each check and replaces `known_hosts`, so that a host the user adds
+    /// works without a restart. A missing file has no entries.
+    pub known_hosts_file: Option<PathBuf>,
+    /// The only hosts that may be contacted, whatever is granted. `None` leaves it to the grants.
+    pub allowed_hosts: Option<Vec<String>>,
+    /// Optional parsed `~/.ssh/config` host alias definitions.
+    pub ssh_config: Option<Arc<SshConfigFile>>,
+    /// Pluggable SSH client transport (confined OpenSSH binary or deterministic mock transport).
+    pub transport: Arc<dyn SshTransport>,
+    /// Port-forward security policy (loopback-only & non-privileged ports `>= 1024` by default).
+    pub forward_policy: PortForwardPolicy,
+    /// Enforce [`CapabilitySpec::NetworkConnect`](oms_contracts::CapabilitySpec::NetworkConnect) grants on `connect`, `forward`, and `exec` (defaults to `true`).
+    pub enforce_network_capabilities: bool,
+    /// Enforce [`CapabilitySpec::SecretUse`](oms_contracts::CapabilitySpec::SecretUse) grants when `KeyHandle` or `PasswordHandle` is used.
+    pub enforce_secret_use_capabilities: bool,
+    /// Default `exec` command timeout in milliseconds (defaults to 30,000 ms).
+    pub default_exec_timeout_ms: u64,
+    /// Default `exec` combined stdout/stderr capture limit in bytes (defaults to 64 KiB).
+    pub default_max_output_bytes: usize,
+}
+
+#[expect(
+    clippy::missing_fields_in_debug,
+    reason = "the transport has no `Debug`, the host key store and ssh config are shown only as presence flags, and the default exec limits are left out"
+)]
+impl fmt::Debug for SshToolConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SshToolConfig")
+            .field("workspace_dir", &self.workspace_dir)
+            .field("known_hosts_empty", &self.known_hosts.is_empty())
+            .field("has_ssh_config", &self.ssh_config.is_some())
+            .field("forward_policy", &self.forward_policy)
+            .field(
+                "enforce_network_capabilities",
+                &self.enforce_network_capabilities,
+            )
+            .field(
+                "enforce_secret_use_capabilities",
+                &self.enforce_secret_use_capabilities,
+            )
+            .finish()
+    }
+}
+
+impl SshToolConfig {
+    /// Construct a fail-closed [`SshToolConfig`] anchored at `workspace_dir`.
+    pub fn new(workspace_dir: impl Into<PathBuf>) -> Self {
+        let ws = workspace_dir.into();
+        let default_kh_path = ws.join(".oms_known_hosts");
+        let builder = OpenSshCommandBuilder::for_installed_client(default_kh_path);
+        let transport = Arc::new(ConfinedOpenSshTransport::new(
+            builder,
+            ws.clone(),
+            OpenSshExecutionMode::CleanEnvProcess,
+        ));
+        Self {
+            workspace_dir: ws,
+            known_hosts: Arc::new(KnownHostsStore::new()),
+            known_hosts_file: None,
+            allowed_hosts: None,
+            ssh_config: None,
+            transport,
+            forward_policy: PortForwardPolicy::default(),
+            enforce_network_capabilities: true,
+            enforce_secret_use_capabilities: false,
+            default_exec_timeout_ms: DEFAULT_EXEC_TIMEOUT_MS,
+            default_max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+        }
+    }
+
+    pub fn with_known_hosts(mut self, store: KnownHostsStore) -> Self {
+        self.known_hosts = Arc::new(store);
+        self
+    }
+
+    /// Use the installed OpenSSH client. Host keys must be in `known_hosts_file`. The login uses the
+    /// agent at `agent_sock` or the default identity files of the user. On Windows, `None` stands
+    /// for the agent of the system.
+    pub fn with_openssh_client(
+        mut self,
+        known_hosts_file: impl Into<PathBuf>,
+        agent_sock: Option<String>,
+    ) -> Self {
+        let known_hosts_file = known_hosts_file.into();
+        let mut builder = OpenSshCommandBuilder::for_installed_client(&known_hosts_file);
+        if let Some(sock) = agent_sock.or_else(|| default_agent().map(str::to_owned)) {
+            builder = builder.with_agent_sock(sock);
+        }
+        self.transport = Arc::new(
+            ConfinedOpenSshTransport::new(
+                builder,
+                self.workspace_dir.clone(),
+                OpenSshExecutionMode::CleanEnvProcess,
+            )
+            .with_installed_keyscan(),
+        );
+        self.known_hosts_file = Some(known_hosts_file);
+        self
+    }
+
+    /// Contact only these hosts, each written as `host` (port 22) or `host:port`.
+    pub fn with_only_hosts(mut self, hosts: Vec<String>) -> Self {
+        self.allowed_hosts = Some(hosts);
+        self
+    }
+
+    pub fn with_ssh_config(mut self, cfg: SshConfigFile) -> Self {
+        self.ssh_config = Some(Arc::new(cfg));
+        self
+    }
+
+    pub fn with_transport(mut self, transport: Arc<dyn SshTransport>) -> Self {
+        self.transport = transport;
+        self
+    }
+
+    pub fn with_forward_policy(mut self, policy: PortForwardPolicy) -> Self {
+        self.forward_policy = policy;
+        self
+    }
+
+    pub fn with_enforce_network_capabilities(mut self, enforce: bool) -> Self {
+        self.enforce_network_capabilities = enforce;
+        self
+    }
+
+    pub fn with_enforce_secret_use_capabilities(mut self, enforce: bool) -> Self {
+        self.enforce_secret_use_capabilities = enforce;
+        self
+    }
+}

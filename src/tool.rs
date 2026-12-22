@@ -3,23 +3,34 @@
 //! `known_hosts` SHA-256 host-key pinning, opaque `SecretHandleId` credentials, zero
 //! option-injection, and strict `NetworkConnect` / port-forward policy enforcement.
 
+mod config;
+mod exec;
+mod input;
+
 use std::{
     collections::BTreeMap,
     fmt, fs, io,
-    path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
-    time::Duration,
 };
 
 use async_trait::async_trait;
 use oms_contracts::{
     ApprovalSeverity, CapabilitySpec, ConflictFootprint, ContentBlock, MountMode, NetworkProtocol,
-    RedirectPolicy, ResourceHandleId, SchedulingClass, SecretHandleId, SpeculationClass,
-    ToolDescriptor, ToolInvocation, ToolOutput,
+    RedirectPolicy, ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor,
+    ToolInvocation, ToolOutput,
 };
-use oms_sdk::{SdkError, Tool, ToolExecutionContext, is_bidi_control, sanitize_terminal_text};
-use serde::{Deserialize, Serialize};
+use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 
+use self::input::{
+    SshToolInput, collect_requested_forwards, parse_input, validate_opaque_secret_handle,
+};
+pub use self::{
+    config::{
+        DEFAULT_EXEC_TIMEOUT_MS, DEFAULT_MAX_OUTPUT_BYTES, MAX_EXEC_TIMEOUT_MS,
+        MAX_OUTPUT_BYTES_CAP, SshToolConfig,
+    },
+    input::SshOp,
+};
 use crate::{
     auth::AuthMethod,
     endpoint::{DEFAULT_SSH_PORT, SshEndpoint},
@@ -27,17 +38,11 @@ use crate::{
     host_info::SshHostInfo,
     known_hosts::KnownHostsStore,
     security::{
-        PortForwardPolicy, SshForwardType, SshPortForward, StructuredForwardInput,
-        enforce_port_forward_policy, parse_port_forward_str, parse_port_forward_structured,
-        parse_ssh_destination, validate_no_control_chars, validate_session_name, validate_ssh_host,
-        validate_ssh_user, verify_network_connect_capability, verify_secret_use_capability,
+        SshPortForward, enforce_port_forward_policy, parse_ssh_destination,
+        validate_no_control_chars, validate_session_name, validate_ssh_host, validate_ssh_user,
+        verify_network_connect_capability, verify_secret_use_capability,
     },
     session_info::{SshSessionInfo, describe_session},
-    ssh_config::SshConfigFile,
-    transport::{
-        ConfinedOpenSshTransport, OpenSshCommandBuilder, OpenSshExecutionMode, SshTransport,
-        installed_client::default_agent,
-    },
     uri::resolve_ssh_uri,
 };
 
@@ -46,238 +51,6 @@ pub const SSH_TOOL_ID: &str = "ssh";
 
 /// Opaque program handle representing the confined OpenSSH `ssh` client binary.
 pub const OPENSSH_CLIENT_HANDLE: &str = "openssh-client";
-
-/// Default remote command execution timeout in milliseconds (30 seconds).
-pub const DEFAULT_EXEC_TIMEOUT_MS: u64 = 30_000;
-
-/// Maximum remote command execution timeout in milliseconds (5 minutes).
-pub const MAX_EXEC_TIMEOUT_MS: u64 = 300_000;
-
-/// Default combined stdout/stderr capture limit in bytes (64 KiB).
-pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 64 * 1024;
-
-/// Hard upper bound on combined stdout/stderr capture in bytes (512 KiB).
-pub const MAX_OUTPUT_BYTES_CAP: usize = 512 * 1024;
-
-/// Operations supported by [`SshTool`] (`op` field).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SshOp {
-    Connect,
-    Disconnect,
-    List,
-    Forward,
-    Unforward,
-    Exec,
-}
-
-impl SshOp {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Connect => "connect",
-            Self::Disconnect => "disconnect",
-            Self::List => "list",
-            Self::Forward => "forward",
-            Self::Unforward => "unforward",
-            Self::Exec => "exec",
-        }
-    }
-}
-
-/// Configuration for [`SshTool`].
-#[derive(Clone)]
-pub struct SshToolConfig {
-    /// Authorized workspace directory.
-    pub workspace_dir: PathBuf,
-    /// Mandatory verified `known_hosts` store (empty store rejects all hosts fail-closed!).
-    pub known_hosts: Arc<KnownHostsStore>,
-    /// File that is read on each check and replaces `known_hosts`, so that a host the user adds
-    /// works without a restart. A missing file has no entries.
-    pub known_hosts_file: Option<PathBuf>,
-    /// The only hosts that may be contacted, whatever is granted. `None` leaves it to the grants.
-    pub allowed_hosts: Option<Vec<String>>,
-    /// Optional parsed `~/.ssh/config` host alias definitions.
-    pub ssh_config: Option<Arc<SshConfigFile>>,
-    /// Pluggable SSH client transport (confined OpenSSH binary or deterministic mock transport).
-    pub transport: Arc<dyn SshTransport>,
-    /// Port-forward security policy (loopback-only & non-privileged ports `>= 1024` by default).
-    pub forward_policy: PortForwardPolicy,
-    /// Enforce [`CapabilitySpec::NetworkConnect`] grants on `connect`, `forward`, and `exec` (defaults to `true`).
-    pub enforce_network_capabilities: bool,
-    /// Enforce [`CapabilitySpec::SecretUse`] grants when `KeyHandle` or `PasswordHandle` is used.
-    pub enforce_secret_use_capabilities: bool,
-    /// Default `exec` command timeout in milliseconds (defaults to 30,000 ms).
-    pub default_exec_timeout_ms: u64,
-    /// Default `exec` combined stdout/stderr capture limit in bytes (defaults to 64 KiB).
-    pub default_max_output_bytes: usize,
-}
-
-#[expect(
-    clippy::missing_fields_in_debug,
-    reason = "the transport has no `Debug`, the host key store and ssh config are shown only as presence flags, and the default exec limits are left out"
-)]
-impl fmt::Debug for SshToolConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SshToolConfig")
-            .field("workspace_dir", &self.workspace_dir)
-            .field("known_hosts_empty", &self.known_hosts.is_empty())
-            .field("has_ssh_config", &self.ssh_config.is_some())
-            .field("forward_policy", &self.forward_policy)
-            .field(
-                "enforce_network_capabilities",
-                &self.enforce_network_capabilities,
-            )
-            .field(
-                "enforce_secret_use_capabilities",
-                &self.enforce_secret_use_capabilities,
-            )
-            .finish()
-    }
-}
-
-impl SshToolConfig {
-    /// Construct a fail-closed [`SshToolConfig`] anchored at `workspace_dir`.
-    pub fn new(workspace_dir: impl Into<PathBuf>) -> Self {
-        let ws = workspace_dir.into();
-        let default_kh_path = ws.join(".oms_known_hosts");
-        let builder = OpenSshCommandBuilder::for_installed_client(default_kh_path);
-        let transport = Arc::new(ConfinedOpenSshTransport::new(
-            builder,
-            ws.clone(),
-            OpenSshExecutionMode::CleanEnvProcess,
-        ));
-        Self {
-            workspace_dir: ws,
-            known_hosts: Arc::new(KnownHostsStore::new()),
-            known_hosts_file: None,
-            allowed_hosts: None,
-            ssh_config: None,
-            transport,
-            forward_policy: PortForwardPolicy::default(),
-            enforce_network_capabilities: true,
-            enforce_secret_use_capabilities: false,
-            default_exec_timeout_ms: DEFAULT_EXEC_TIMEOUT_MS,
-            default_max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
-        }
-    }
-
-    pub fn with_known_hosts(mut self, store: KnownHostsStore) -> Self {
-        self.known_hosts = Arc::new(store);
-        self
-    }
-
-    /// Use the installed OpenSSH client. Host keys must be in `known_hosts_file`. The login uses the
-    /// agent at `agent_sock` or the default identity files of the user. On Windows, `None` stands
-    /// for the agent of the system.
-    pub fn with_openssh_client(
-        mut self,
-        known_hosts_file: impl Into<PathBuf>,
-        agent_sock: Option<String>,
-    ) -> Self {
-        let known_hosts_file = known_hosts_file.into();
-        let mut builder = OpenSshCommandBuilder::for_installed_client(&known_hosts_file);
-        if let Some(sock) = agent_sock.or_else(|| default_agent().map(str::to_owned)) {
-            builder = builder.with_agent_sock(sock);
-        }
-        self.transport = Arc::new(
-            ConfinedOpenSshTransport::new(
-                builder,
-                self.workspace_dir.clone(),
-                OpenSshExecutionMode::CleanEnvProcess,
-            )
-            .with_installed_keyscan(),
-        );
-        self.known_hosts_file = Some(known_hosts_file);
-        self
-    }
-
-    /// Contact only these hosts, each written as `host` (port 22) or `host:port`.
-    pub fn with_only_hosts(mut self, hosts: Vec<String>) -> Self {
-        self.allowed_hosts = Some(hosts);
-        self
-    }
-
-    pub fn with_ssh_config(mut self, cfg: SshConfigFile) -> Self {
-        self.ssh_config = Some(Arc::new(cfg));
-        self
-    }
-
-    pub fn with_transport(mut self, transport: Arc<dyn SshTransport>) -> Self {
-        self.transport = transport;
-        self
-    }
-
-    pub fn with_forward_policy(mut self, policy: PortForwardPolicy) -> Self {
-        self.forward_policy = policy;
-        self
-    }
-
-    pub fn with_enforce_network_capabilities(mut self, enforce: bool) -> Self {
-        self.enforce_network_capabilities = enforce;
-        self
-    }
-
-    pub fn with_enforce_secret_use_capabilities(mut self, enforce: bool) -> Self {
-        self.enforce_secret_use_capabilities = enforce;
-        self
-    }
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(untagged)]
-enum ForwardInputSpec {
-    Single(String),
-    Multiple(Vec<String>),
-}
-
-/// JSON input schema for [`SshTool`].
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SshToolInput {
-    op: SshOp,
-    #[serde(default)]
-    host: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    user: Option<String>,
-    #[serde(default)]
-    port: Option<u16>,
-    /// Opaque `SecretHandleId` for private-key authentication (R19).
-    #[serde(default)]
-    key_handle: Option<String>,
-    /// Opaque `SecretHandleId` for password authentication (R19).
-    #[serde(default)]
-    password_handle: Option<String>,
-    /// Forbidden raw password field — explicitly trapped to fail closed without echoing!
-    #[serde(default)]
-    password: Option<String>,
-    /// Forbidden raw private key / path field — explicitly trapped to fail closed without echoing!
-    #[serde(default)]
-    key: Option<String>,
-    #[serde(default)]
-    compat: Option<bool>,
-    #[serde(default)]
-    forward: Option<ForwardInputSpec>,
-    #[serde(default)]
-    forward_type: Option<SshForwardType>,
-    #[serde(default)]
-    local_port: Option<u16>,
-    #[serde(default)]
-    local_host: Option<String>,
-    #[serde(default)]
-    remote_port: Option<u16>,
-    #[serde(default)]
-    remote_host: Option<String>,
-    #[serde(default)]
-    command: Option<String>,
-    #[serde(default)]
-    uri: Option<String>,
-    #[serde(default)]
-    timeout_ms: Option<u64>,
-    #[serde(default)]
-    max_output_bytes: Option<usize>,
-}
 
 #[derive(Clone)]
 struct ActiveSessionRecord {
@@ -316,56 +89,6 @@ impl ActiveSessionRecord {
     }
 }
 
-fn validate_opaque_secret_handle(raw: &str, field_name: &str) -> Result<SecretHandleId, SshError> {
-    if raw.contains("-----BEGIN")
-        || raw.contains("PRIVATE KEY")
-        || raw.contains('\n')
-        || raw.contains('\r')
-        || raw.contains(' ')
-    {
-        return Err(SshError::RawSecretRejected(format!(
-            "`{field_name}` appears to contain raw key/secret material instead of an opaque SecretHandleId (R19)"
-        )));
-    }
-    SecretHandleId::new(raw.to_owned())
-        .map_err(|_| SshError::InvalidArgument(format!("invalid `{field_name}` identifier")))
-}
-
-fn collect_requested_forwards(input: &SshToolInput) -> Result<Vec<SshPortForward>, SshError> {
-    let default_type = input.forward_type.unwrap_or(SshForwardType::Local);
-    let mut out = Vec::new();
-
-    if let Some(fwd_spec) = &input.forward {
-        match fwd_spec {
-            ForwardInputSpec::Single(spec) => {
-                if !spec.trim().is_empty() {
-                    out.push(parse_port_forward_str(spec, default_type)?);
-                }
-            }
-            ForwardInputSpec::Multiple(list) => {
-                for item in list {
-                    if !item.trim().is_empty() {
-                        out.push(parse_port_forward_str(item, default_type)?);
-                    }
-                }
-            }
-        }
-    }
-
-    if input.local_port.is_some() || input.remote_port.is_some() {
-        let structured = StructuredForwardInput {
-            forward_type: input.forward_type,
-            local_port: input.local_port,
-            local_host: input.local_host.clone(),
-            remote_port: input.remote_port,
-            remote_host: input.remote_host.clone(),
-        };
-        out.push(parse_port_forward_structured(&structured, default_type)?);
-    }
-
-    Ok(out)
-}
-
 /// What a call contacts, worked out without I/O.
 struct CallTarget {
     endpoint: SshEndpoint,
@@ -373,15 +96,6 @@ struct CallTarget {
     auth: AuthMethod,
     /// Port forwards that the call opens.
     forwards: Vec<SshPortForward>,
-}
-
-fn parse_input(arguments: &serde_json::Value) -> Result<SshToolInput, SdkError> {
-    SshToolInput::deserialize(arguments)
-        .map_err(|error| SdkError::InvalidArgument(format!("invalid ssh tool arguments: {error}")))
-}
-
-fn shell_single_quote(path: &str) -> String {
-    format!("'{}'", path.replace('\'', "'\\''"))
 }
 
 /// Slot 3 Hardened SSH tool (`oms_sdk::Tool`).
@@ -1057,159 +771,6 @@ impl SshTool {
             artifacts: Vec::new(),
         })
     }
-
-    async fn handle_exec(
-        &self,
-        input: &SshToolInput,
-        invocation: &ToolInvocation,
-        ctx: &mut ToolExecutionContext,
-    ) -> Result<ToolOutput, SshError> {
-        let raw_cmd = input.command.as_deref().ok_or_else(|| {
-            SshError::InvalidArgument("exec requires a non-empty `command` string".to_owned())
-        })?;
-        if raw_cmd.trim().is_empty() {
-            return Err(SshError::InvalidArgument(
-                "exec `command` must not be empty".to_owned(),
-            ));
-        }
-        // Reject NUL, raw ESC, non-whitespace C0/C1 controls, and Unicode bidi overrides in remote commands.
-        for ch in raw_cmd.chars() {
-            let cp = ch as u32;
-            let is_disallowed_ctrl = (cp < 0x20 && !matches!(ch, '\t' | '\n' | '\r'))
-                || cp == 0x7f
-                || (0x80..=0x9f).contains(&cp);
-            if ch == '\0' || ch == '\x1b' || is_bidi_control(ch) || is_disallowed_ctrl {
-                return Err(SshError::OptionInjectionBlocked(format!(
-                    "remote SSH command contains forbidden control character U+{cp:04X}"
-                )));
-            }
-        }
-
-        let (target_name, remote_cwd) = self.resolve_exec_session(input)?;
-        let (endpoint, auth) = self.open_session(&target_name)?;
-
-        // 1. Re-validate NetworkConnect (+ optional SecretUse) capability before execution.
-        self.enforce_endpoint_capabilities(&endpoint, &auth, &invocation.granted_capabilities)?;
-
-        // 2. Mandatory host-key re-verification before exec (MITM fail-closed!).
-        let verified_fp = self.verify_endpoint_host_key(&endpoint).await?;
-
-        let timeout_ms = match input.timeout_ms {
-            None => self.config.default_exec_timeout_ms,
-            Some(0) => {
-                return Err(SshError::InvalidArgument(
-                    "timeout_ms must be >= 1".to_owned(),
-                ));
-            }
-            Some(ms) => ms.min(MAX_EXEC_TIMEOUT_MS),
-        };
-        let max_output_bytes = match input.max_output_bytes {
-            None => self.config.default_max_output_bytes,
-            Some(0) => {
-                return Err(SshError::InvalidArgument(
-                    "max_output_bytes must be >= 1".to_owned(),
-                ));
-            }
-            Some(bytes) => bytes.min(MAX_OUTPUT_BYTES_CAP),
-        };
-
-        let effective_command = match &remote_cwd {
-            Some(dir) => command_in_directory(dir, raw_cmd),
-            None => raw_cmd.to_owned(),
-        };
-
-        let outcome = self
-            .config
-            .transport
-            .exec_command(
-                &endpoint,
-                &auth,
-                &effective_command,
-                Duration::from_millis(timeout_ms),
-                max_output_bytes,
-                &mut ctx.cancel,
-            )
-            .await?;
-
-        // Each stream on its own, so that an unfinished escape sequence cannot hide what follows.
-        let stdout = sanitize_terminal_text(&outcome.stdout);
-        let stderr = sanitize_terminal_text(&outcome.stderr);
-        let mut rendered = stdout.clone();
-        if !stderr.is_empty() {
-            if !rendered.is_empty() && !rendered.ends_with('\n') {
-                rendered.push('\n');
-            }
-            rendered.push_str("[stderr]\n");
-            rendered.push_str(&stderr);
-        }
-        // Ending the client says nothing about the command on the other machine.
-        if outcome.timed_out {
-            return Err(SshError::TimedOut(format!(
-                "no result within {timeout_ms}ms. The command may still run on `{}`. Output so far:\n{}",
-                endpoint.format_address(),
-                output_tail(&rendered)
-            )));
-        }
-        // `ssh` exits with 255 for its own errors. Without a code a signal killed it.
-        if matches!(outcome.exit_code, None | Some(255)) {
-            return Err(SshError::ConnectionLost(format!(
-                "`ssh` ended without the exit code of the command, which may have run on `{}`:\n{}",
-                endpoint.format_address(),
-                output_tail(&rendered)
-            )));
-        }
-        if outcome.truncated {
-            if !rendered.is_empty() && !rendered.ends_with('\n') {
-                rendered.push('\n');
-            }
-            rendered.push_str("[output truncated to ");
-            rendered.push_str(&max_output_bytes.to_string());
-            rendered.push_str(" bytes]");
-        }
-        let is_error = outcome.exit_code != Some(0);
-        if rendered.is_empty() && is_error {
-            rendered = format!("SSH command exited with code {:?}", outcome.exit_code);
-        }
-
-        Ok(ToolOutput {
-            content_blocks: vec![ContentBlock::Text { text: rendered }],
-            details_json: serde_json::json!({
-                "op": "exec",
-                "session": target_name,
-                "address": endpoint.format_address(),
-                "host_key_fingerprint": verified_fp,
-                "exit_code": outcome.exit_code,
-                "stdout": stdout,
-                "stderr": stderr,
-                "timed_out": outcome.timed_out,
-                "truncated": outcome.truncated,
-            }),
-            is_error,
-            artifacts: Vec::new(),
-        })
-    }
-}
-
-/// `command` for the remote shell, run in `dir`. A leading `~` is the home directory.
-///
-/// The closing parenthesis has a line of its own, because the command can end with a comment or a
-/// here-document.
-fn command_in_directory(dir: &str, command: &str) -> String {
-    let target = if dir == "~" {
-        "\"$HOME\"".to_owned()
-    } else if let Some(below_home) = dir.strip_prefix("~/") {
-        format!("\"$HOME\"/{}", shell_single_quote(below_home))
-    } else {
-        shell_single_quote(dir)
-    };
-    format!("cd -- {target} && ( {command}\n)")
-}
-
-/// The end of the output, short enough for an error message.
-fn output_tail(output: &str) -> &str {
-    const MAX_TAIL_BYTES: usize = 4096;
-    let start = output.ceil_char_boundary(output.len().saturating_sub(MAX_TAIL_BYTES));
-    output.get(start..).unwrap_or_default()
 }
 
 #[expect(
