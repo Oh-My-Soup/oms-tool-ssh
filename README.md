@@ -15,7 +15,7 @@ The enable command also adds `ssh` to the `tools` config key.
 Current limitations:
 
 - `connect` always fails, so no other operation has a session to work on. `oms-next` grants access only to the placeholder host `ssh-target:22`, and the OpenSSH transport never obtains a server's host key to check.
-- The OpenSSH transport does not open port forwards or use key and password handles.
+- The OpenSSH transport cannot open port forwards or use key and password handles, and returns an error for them. This includes hosts whose `ssh_config` entry sets `IdentityFile`, `LocalForward`, `RemoteForward` or `DynamicForward`.
 
 ## Permissions
 

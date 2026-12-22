@@ -3,7 +3,13 @@
 
 #![forbid(unsafe_code)]
 
-use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use oms_contracts::{
@@ -17,10 +23,10 @@ use oms_sdk::{
     default_handshake_info,
 };
 use oms_tool_ssh::{
-    AuthMethod, ConfigTrustLevel, KnownHostsStore, MODULE_ID, MockSshTransport,
-    OpenSshCommandBuilder, PresentedHostKey, SSH_TOOL_ID, SshConfigFile, SshEndpoint,
-    SshExecOutcome, SshHostInfo, SshTool, SshToolConfig, describe_host_info, module_manifest_toml,
-    parse_ssh_uri, resolve_ssh_uri,
+    AuthMethod, ConfigTrustLevel, ConfinedOpenSshTransport, KnownHostsStore, MODULE_ID,
+    MockSshTransport, OpenSshCommandBuilder, OpenSshExecutionMode, PresentedHostKey, SSH_TOOL_ID,
+    SshConfigFile, SshEndpoint, SshError, SshExecOutcome, SshHostInfo, SshTool, SshToolConfig,
+    SshTransport, describe_host_info, module_manifest_toml, parse_ssh_uri, resolve_ssh_uri,
 };
 use oms_wire::{WireDeadlines, WireLimits};
 
@@ -1234,4 +1240,324 @@ async fn m3_percent_decoded_control_and_bidi_uri_rejected_and_remote_cd_grouped_
         executed[1].command,
         "cd -- \"$HOME\"/'app/sub' && ( pwd; ls )"
     );
+}
+
+// ============================================================================
+// Known hosts markers and revocations
+// ============================================================================
+
+#[test]
+fn known_hosts_unknown_marker_is_an_error() {
+    let key = PresentedHostKey::ed25519_from_raw_32([0x71; 32]);
+    let line = key.to_known_hosts_line("h.example", 22);
+
+    for marker in ["@REVOKED", "@Cert-Authority", "@revoke", "@"] {
+        let err = KnownHostsStore::parse_known_hosts(&format!("{marker} {line}\n"))
+            .expect_err("an unknown marker must not become a pin");
+        assert!(
+            matches!(&err, SshError::InvalidArgument(msg) if msg.contains("line 1")),
+            "unexpected error for `{marker}`: {err:?}"
+        );
+    }
+
+    let ca_only = KnownHostsStore::parse_known_hosts(&format!("@cert-authority {line}\n"))
+        .expect("CA lines are valid");
+    assert!(matches!(
+        ca_only.verify_host_key("h.example", 22, &key),
+        Err(SshError::UnknownHostKey { .. })
+    ));
+}
+
+#[test]
+fn only_hashed_revoked_lines_may_have_an_unsupported_key_type() {
+    let pinned = PresentedHostKey::ed25519_from_raw_32([0x75; 32]);
+    let revoked = PresentedHostKey::ed25519_from_raw_32([0x76; 32]);
+    let pin_line = pinned.to_known_hosts_line("h.example", 22);
+    let revoked_line = revoked.to_known_hosts_line("h.example", 22);
+
+    let text = format!(
+        "@revoked |1|c2FsdA==|aGFzaA== ssh-dss AAAAB3NzaC1kc3M=\n{pin_line}\n@revoked {revoked_line}\n"
+    );
+    let store = KnownHostsStore::parse_known_hosts(&text)
+        .expect("a hashed revocation of an unsupported key must not stop the file from loading");
+    assert!(store.verify_host_key("h.example", 22, &pinned).is_ok());
+    assert!(matches!(
+        store.verify_host_key("h.example", 22, &revoked),
+        Err(SshError::RevokedHostKey { .. })
+    ));
+
+    // A mistyped revocation must be reported, not ignored.
+    assert!(
+        KnownHostsStore::parse_known_hosts("@revoked h.example ssh-ed25519x AAAAB3NzaC1kc3M=")
+            .is_err()
+    );
+}
+
+#[test]
+fn revoked_wildcards_match_on_any_port_and_win_over_pins() {
+    let key = PresentedHostKey::ed25519_from_raw_32([0x72; 32]);
+    let key_field = key
+        .to_known_hosts_line("h.example", 22)
+        .strip_prefix("h.example ")
+        .expect("host comes first")
+        .to_owned();
+    let verify = |revoked_hosts: &str, port: u16| {
+        let pin = key.to_known_hosts_line("h.example", port);
+        let text = format!("{pin}\n@revoked {revoked_hosts} {key_field}\n");
+        KnownHostsStore::parse_known_hosts(&text)
+            .expect("parse known_hosts")
+            .verify_host_key("h.example", port, &key)
+    };
+
+    for (revoked_hosts, port) in [
+        ("*", 2222),
+        ("[*.example]:2222", 2222),
+        ("[h.example]:*", 2222),
+        ("[h.example]:2222", 2222),
+        ("other.example,*", 2222),
+        ("*", 22),
+        ("h.example", 22),
+        ("[*.example]:22", 22),
+        // The host of a hashed entry is unknown, so its key is refused everywhere.
+        ("|1|c2FsdA==|aGFzaA==", 22),
+        ("|1|c2FsdA==|aGFzaA==", 2222),
+    ] {
+        assert!(
+            matches!(
+                verify(revoked_hosts, port),
+                Err(SshError::RevokedHostKey { .. })
+            ),
+            "`@revoked {revoked_hosts}` must cover port {port}"
+        );
+    }
+
+    // As in OpenSSH, a plain host name covers only port 22.
+    for (revoked_hosts, port) in [
+        ("h.example", 2222),
+        ("[h.example]:2200", 2222),
+        ("*,![h.example]:2222", 2222),
+        ("other.example", 22),
+    ] {
+        assert!(
+            verify(revoked_hosts, port).is_ok(),
+            "`@revoked {revoked_hosts}` must not cover port {port}"
+        );
+    }
+
+    // Pins stay strict: a wildcard does not trust a key on another port.
+    let wildcard_pin =
+        KnownHostsStore::parse_known_hosts(&format!("* {key_field}\n")).expect("parse known_hosts");
+    assert!(matches!(
+        wildcard_pin.verify_host_key("h.example", 2222, &key),
+        Err(SshError::UnknownHostKey { .. })
+    ));
+}
+
+// ============================================================================
+// OpenSSH transport limits
+// ============================================================================
+
+/// `/bin/echo` stands in for `ssh`, so every command that is run succeeds.
+fn echo_transport(workspace: &Path) -> ConfinedOpenSshTransport {
+    ConfinedOpenSshTransport::new(
+        OpenSshCommandBuilder::new("/bin/echo", workspace.join("known_hosts")),
+        workspace,
+        OpenSshExecutionMode::CleanEnvProcess,
+    )
+}
+
+#[tokio::test]
+async fn openssh_transport_refuses_key_and_password_handles() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let transport = echo_transport(tmp.path());
+    let endpoint = SshEndpoint {
+        host: "h.example".to_owned(),
+        username: None,
+        port: 22,
+        explicit_port: false,
+    };
+    let handle = SecretHandleId::new("sec_unusable_handle").unwrap();
+
+    for auth in [
+        AuthMethod::KeyHandle(handle.clone()),
+        AuthMethod::PasswordHandle(handle),
+    ] {
+        let open_err = transport
+            .open_connection(&endpoint, &auth, true)
+            .await
+            .expect_err("open_connection must refuse a handle it cannot use");
+        let exec_err = transport
+            .exec_command(
+                &endpoint,
+                &auth,
+                "id",
+                Duration::from_secs(5),
+                1024,
+                &mut CancelSignal::never(),
+            )
+            .await
+            .expect_err("exec_command must refuse a handle it cannot use");
+        for err in [open_err, exec_err] {
+            let text = err.to_string();
+            assert!(text.contains("cannot use a key handle"), "{text}");
+            assert!(!text.contains("sec_unusable_handle"), "{text}");
+        }
+    }
+
+    transport
+        .open_connection(&endpoint, &AuthMethod::Agent, true)
+        .await
+        .expect("agent auth is still accepted");
+}
+
+#[tokio::test]
+async fn openssh_transport_port_forward_fails_and_is_not_recorded() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let key = PresentedHostKey::ed25519_from_raw_32([0x73; 32]);
+    let mut known_hosts = KnownHostsStore::new();
+    known_hosts.pin_host_key("h.example", 22, &key);
+    let transport = echo_transport(tmp.path());
+    transport.register_scanned_host_key("h.example", 22, key);
+    let tool = SshTool::new(
+        SshToolConfig::new(tmp.path())
+            .with_known_hosts(known_hosts)
+            .with_transport(Arc::new(transport)),
+    );
+    let run = |call_id: u64, args: serde_json::Value| {
+        tool.execute(
+            make_invocation_with_caps(call_id, args, vec![tcp_cap("h.example", 22)]),
+            make_ctx(call_id),
+        )
+    };
+
+    let connect_err = run(
+        400,
+        serde_json::json!({
+            "op": "connect",
+            "host": "h.example",
+            "name": "box",
+            "forward": "8080:127.0.0.1:80"
+        }),
+    )
+    .await
+    .expect_err("connect must not report a tunnel that was not opened");
+    assert!(
+        connect_err
+            .to_string()
+            .contains("cannot open port forwards"),
+        "{connect_err}"
+    );
+    assert!(tool.open_session_endpoints().is_empty());
+
+    run(
+        401,
+        serde_json::json!({ "op": "connect", "host": "h.example", "name": "box" }),
+    )
+    .await
+    .expect("connect without forwards");
+    let forward_err = run(
+        402,
+        serde_json::json!({ "op": "forward", "name": "box", "forward": "8080:127.0.0.1:80" }),
+    )
+    .await
+    .expect_err("forward must not report a tunnel that was not opened");
+    assert!(
+        forward_err
+            .to_string()
+            .contains("cannot open port forwards"),
+        "{forward_err}"
+    );
+
+    let listed = run(403, serde_json::json!({ "op": "list" }))
+        .await
+        .expect("list");
+    assert_eq!(listed.details_json["sessions"][0]["name"], "box");
+    assert!(
+        listed.details_json["sessions"][0]["forwards"].is_null(),
+        "no forward may be recorded: {}",
+        listed.details_json
+    );
+}
+
+// ============================================================================
+// ssh_config `HostName` tokens
+// ============================================================================
+
+#[tokio::test]
+async fn ssh_config_hostname_expands_percent_h_and_refuses_other_tokens_per_host() {
+    let cfg = SshConfigFile::parse(
+        "
+        Host web*
+            HostName %h.example.com
+        Host literal
+            HostName %%h.example.com
+        Host badtoken
+            HostName %p.example.com
+        Host trailing
+            HostName example.com%
+        ",
+        ConfigTrustLevel::TrustedUser,
+    )
+    .expect("a HostName token must not stop the whole config from loading");
+
+    let hostname_of = |alias: &str| cfg.resolve(alias).hostname;
+    assert_eq!(hostname_of("web1").as_deref(), Some("web1.example.com"));
+    assert_eq!(hostname_of("literal").as_deref(), Some("%h.example.com"));
+
+    let web = resolve_ssh_uri("ssh://web1/tmp", &BTreeMap::new(), Some(&cfg))
+        .expect("resolve an expanded host");
+    assert_eq!(web.endpoint.host, "web1.example.com");
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let key = PresentedHostKey::ed25519_from_raw_32([0x74; 32]);
+    let mut known_hosts = KnownHostsStore::new();
+    known_hosts.pin_host_key("web1.example.com", 22, &key);
+    let mock = MockSshTransport::new();
+    mock.register_host("web1.example.com", 22, key, SshHostInfo::linux_bash());
+    let tool = SshTool::new(
+        SshToolConfig::new(tmp.path())
+            .with_known_hosts(known_hosts)
+            .with_ssh_config(cfg.clone())
+            .with_transport(Arc::new(mock)),
+    );
+    let connect = |call_id: u64, host: &str| {
+        tool.execute(
+            make_invocation_with_caps(
+                call_id,
+                serde_json::json!({ "op": "connect", "host": host }),
+                vec![tcp_cap("*", 22)],
+            ),
+            make_ctx(call_id),
+        )
+    };
+    connect(500, "web1")
+        .await
+        .expect("connect to the expanded host");
+
+    // A percent sign is never valid in a host name, so these hosts are refused when used.
+    for (call_id, alias) in [(501, "literal"), (502, "badtoken"), (503, "trailing")] {
+        let err = connect(call_id, alias)
+            .await
+            .expect_err("a host name with a percent sign must be refused");
+        assert!(
+            err.to_string().contains("forbidden metacharacters"),
+            "{alias}: {err}"
+        );
+        assert!(
+            resolve_ssh_uri(&format!("ssh://{alias}/tmp"), &BTreeMap::new(), Some(&cfg)).is_err(),
+            "ssh:// must refuse `{alias}` too"
+        );
+    }
+
+    // The rest of the value is still checked when the file is parsed.
+    for bad_hostname in ["-%h", "%h;id", "%h$(id)", "%h example.com"] {
+        assert!(
+            SshConfigFile::parse(
+                &format!("Host web*\n  HostName {bad_hostname}\n"),
+                ConfigTrustLevel::TrustedUser
+            )
+            .is_err(),
+            "`HostName {bad_hostname}` must be rejected"
+        );
+    }
 }

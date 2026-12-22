@@ -271,6 +271,8 @@ pub enum OpenSshExecutionMode {
 }
 
 /// Real OpenSSH binary subprocess transport using [`OpenSshCommandBuilder`].
+///
+/// It cannot use key or password handles or open port forwards, and returns an error for them.
 pub struct ConfinedOpenSshTransport {
     builder: OpenSshCommandBuilder,
     mode: OpenSshExecutionMode,
@@ -422,6 +424,17 @@ impl ConfinedOpenSshTransport {
     }
 }
 
+/// Without this check `ssh` would run without the handle and try its default identity files.
+fn refuse_secret_handle(auth: &AuthMethod) -> Result<(), SshError> {
+    if auth.secret_handle().is_some() {
+        return Err(SshError::InvalidArgument(
+            "the OpenSSH transport cannot use a key handle, a password handle or an ssh_config `IdentityFile`"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl SshTransport for ConfinedOpenSshTransport {
     async fn fetch_host_key(&self, endpoint: &SshEndpoint) -> Result<PresentedHostKey, SshError> {
@@ -441,6 +454,7 @@ impl SshTransport for ConfinedOpenSshTransport {
         auth: &AuthMethod,
         _compat: bool,
     ) -> Result<SshHostInfo, SshError> {
+        refuse_secret_handle(auth)?;
         let built = self
             .builder
             .build(endpoint, auth, &[], None, Some("uname -s"))?;
@@ -474,9 +488,12 @@ impl SshTransport for ConfinedOpenSshTransport {
     async fn start_forward(
         &self,
         _endpoint: &SshEndpoint,
-        _forward: &SshPortForward,
+        forward: &SshPortForward,
     ) -> Result<(), SshError> {
-        Ok(())
+        Err(SshError::InvalidArgument(format!(
+            "the OpenSSH transport cannot open port forwards; `{} {}` was not started",
+            forward.flag, forward.spec
+        )))
     }
 
     async fn stop_forward(
@@ -496,6 +513,7 @@ impl SshTransport for ConfinedOpenSshTransport {
         max_output_bytes: usize,
         cancel: &mut CancelSignal,
     ) -> Result<SshExecOutcome, SshError> {
+        refuse_secret_handle(auth)?;
         let built = self
             .builder
             .build(endpoint, auth, &[], None, Some(command))?;

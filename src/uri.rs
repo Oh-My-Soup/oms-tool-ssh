@@ -335,9 +335,10 @@ pub fn resolve_ssh_uri(
 
     // 2. Fall back to ~/.ssh/config resolution or literal host endpoint.
     let cfg_resolved = ssh_config.map_or_default(|cfg| cfg.resolve(&parsed.host_or_session));
-    let host = cfg_resolved
-        .hostname
-        .unwrap_or_else(|| parsed.host_or_session.clone());
+    let host = match cfg_resolved.hostname {
+        Some(hostname) => validate_ssh_host(&hostname)?,
+        None => parsed.host_or_session.clone(),
+    };
     let username = parsed.username.or(cfg_resolved.user);
     let explicit_port = parsed.port.is_some() || cfg_resolved.port.is_some();
     let port = parsed

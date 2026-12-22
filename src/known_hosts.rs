@@ -154,6 +154,10 @@ impl KnownHostsStore {
     }
 
     /// Parse standard OpenSSH `known_hosts` file contents.
+    ///
+    /// A marker other than `@revoked` or `@cert-authority` is an error. Hashed host names cannot be
+    /// matched: a hashed pin is skipped, and a hashed `@revoked` entry refuses its key for every host.
+    /// A hashed `@revoked` entry with an unsupported key type is skipped.
     pub fn parse_known_hosts(content: &str) -> Result<Self, SshError> {
         let mut store = Self::new();
         for (idx, raw_line) in content.lines().enumerate() {
@@ -174,7 +178,15 @@ impl KnownHostsStore {
                         "malformed known_hosts marker on line {line_no}"
                     )));
                 };
-                (marker == "@revoked", marker == "@cert-authority", hosts)
+                match marker {
+                    "@revoked" => (true, false, hosts),
+                    "@cert-authority" => (false, true, hosts),
+                    _ => {
+                        return Err(SshError::InvalidArgument(format!(
+                            "malformed known_hosts marker on line {line_no}"
+                        )));
+                    }
+                }
             } else {
                 (false, false, first)
             };
@@ -183,17 +195,24 @@ impl KnownHostsStore {
                 // CA certificate entries are skipped for direct host-key fingerprint pinning.
                 continue;
             }
-            if hosts_token.starts_with("|1|") {
+            let hashed_host = hosts_token.starts_with("|1|");
+            if hashed_host && !revoked {
                 // Hashed HMAC-SHA1 hostnames cannot be matched without plain host pattern or salt HMAC;
                 // skip unindexed hashed lines rather than trusting blindly.
                 continue;
             }
+            // The host of a hashed revocation is unknown, so its key is refused for all hosts.
+            let hosts_token = if hashed_host { "*" } else { hosts_token };
 
             let alg = parts.next().ok_or_else(|| {
                 SshError::InvalidArgument(format!(
                     "missing key algorithm in known_hosts line {line_no}"
                 ))
             })?;
+            if hashed_host && canonical_wire_key_type(alg).is_none() {
+                // `PresentedHostKey` refuses these key types, so there is nothing to revoke.
+                continue;
+            }
             let b64_key = parts.next().ok_or_else(|| {
                 SshError::InvalidArgument(format!(
                     "missing base64 public key in known_hosts line {line_no}"
@@ -290,7 +309,7 @@ impl KnownHostsStore {
         let mut matched_valid = false;
 
         for entry in &self.entries {
-            if !known_host_patterns_match(&entry.host_patterns, host, port) {
+            if !known_host_patterns_match(&entry.host_patterns, host, port, entry.revoked) {
                 continue;
             }
             if entry.revoked {
@@ -349,7 +368,9 @@ fn canonical_known_host_pattern(host: &str, port: u16) -> String {
     }
 }
 
-fn known_host_patterns_match(patterns: &[String], host: &str, port: u16) -> bool {
+/// Pins on a port other than 22 match only an exact `[host]:port`. Revocations also match by
+/// wildcard on any port, as in OpenSSH, so `@revoked *` covers every host and port.
+fn known_host_patterns_match(patterns: &[String], host: &str, port: u16, revoked: bool) -> bool {
     let bare = host
         .strip_prefix('[')
         .and_then(|inner| inner.strip_suffix(']'))
@@ -362,7 +383,10 @@ fn known_host_patterns_match(patterns: &[String], host: &str, port: u16) -> bool
         let neg = pat.starts_with('!');
         let host_glob = pat.strip_prefix('!').unwrap_or(pat).to_ascii_lowercase();
 
-        let is_match = if host_glob.starts_with('[') && host_glob.contains("]:") {
+        let is_match = if revoked {
+            simple_host_glob(&host_glob, &bracketed_with_port)
+                || (port == DEFAULT_SSH_PORT && simple_host_glob(&host_glob, &bare))
+        } else if host_glob.starts_with('[') && host_glob.contains("]:") {
             host_glob == bracketed_with_port
         } else if port == DEFAULT_SSH_PORT {
             simple_host_glob(&host_glob, &bare)

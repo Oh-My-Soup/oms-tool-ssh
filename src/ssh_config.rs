@@ -29,6 +29,8 @@ pub enum ConfigTrustLevel {
 /// Resolved effective SSH parameters for a queried host alias (OpenSSH first-match-wins semantics).
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct ResolvedHostConfig {
+    /// `HostName` with `%h` and `%%` expanded. Check it with [`validate_ssh_host`] before use: a
+    /// value with any other `%` token keeps its `%`, which that check refuses.
     pub hostname: Option<String>,
     pub user: Option<String>,
     pub port: Option<u16>,
@@ -200,7 +202,18 @@ impl SshConfigFile {
                 }
 
                 "hostname" => {
-                    let host = validate_ssh_host(&val)?;
+                    let host = if val.contains('%') {
+                        // Tokens are expanded in `resolve`, so a bad one affects only hosts that
+                        // use this block. The rest of the value is checked here.
+                        validate_ssh_host(&val.replace('%', "x")).map_err(|_| {
+                            SshError::InvalidArgument(format!(
+                                "invalid ssh_config `HostName` value `{val}` on line {line_no}"
+                            ))
+                        })?;
+                        val
+                    } else {
+                        validate_ssh_host(&val)?
+                    };
                     if current.hostname.is_none() {
                         current.hostname = Some(host);
                     }
@@ -271,7 +284,7 @@ impl SshConfigFile {
             if host_patterns_match(&block.patterns, query_host) {
                 if out.hostname.is_none() {
                     if let Some(hn) = &block.hostname {
-                        out.hostname = Some(hn.replace("%h", query_host));
+                        out.hostname = Some(expand_hostname_tokens(hn, query_host));
                     }
                 }
                 if out.user.is_none() {
@@ -310,6 +323,25 @@ impl SshConfigFile {
         }
         aliases
     }
+}
+
+/// Expand the tokens OpenSSH accepts in `HostName`: `%h` is the queried host and `%%` is a percent
+/// sign. Any other `%` is kept, so [`validate_ssh_host`] refuses the result.
+fn expand_hostname_tokens(template: &str, query_host: &str) -> String {
+    let mut expanded = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some((before, after)) = rest.split_once('%') {
+        expanded.push_str(before);
+        if let Some(tail) = after.strip_prefix('h') {
+            expanded.push_str(query_host);
+            rest = tail;
+        } else {
+            expanded.push('%');
+            rest = after.strip_prefix('%').unwrap_or(after);
+        }
+    }
+    expanded.push_str(rest);
+    expanded
 }
 
 /// Deterministically map an `IdentityFile` path identifier to an opaque [`SecretHandleId`]

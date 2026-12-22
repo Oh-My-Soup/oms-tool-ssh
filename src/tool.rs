@@ -1002,11 +1002,11 @@ impl Tool for SshTool {
                     },
                     "key_handle": {
                         "type": "string",
-                        "description": "connect: opaque SecretHandleId for host-brokered private-key auth (never pass raw keys)."
+                        "description": "connect: opaque SecretHandleId for host-brokered private-key auth (never pass raw keys). The OpenSSH transport does not support this and returns an error."
                     },
                     "password_handle": {
                         "type": "string",
-                        "description": "connect: opaque SecretHandleId for host-brokered password auth (never pass raw passwords)."
+                        "description": "connect: opaque SecretHandleId for host-brokered password auth (never pass raw passwords). The OpenSSH transport does not support this and returns an error."
                     },
                     "compat": {
                         "type": "boolean",
@@ -1017,7 +1017,7 @@ impl Tool for SshTool {
                             { "type": "string" },
                             { "type": "array", "items": { "type": "string" } }
                         ],
-                        "description": "connect/forward/unforward: port forward spec(s), e.g. `8080:127.0.0.1:80`, `L:8080:localhost:80`, `R:9000:localhost:3000`, `D:1080`."
+                        "description": "connect/forward/unforward: port forward spec(s), e.g. `8080:127.0.0.1:80`, `L:8080:localhost:80`, `R:9000:localhost:3000`, `D:1080`. The OpenSSH transport cannot open port forwards and returns an error."
                     },
                     "forward_type": {
                         "type": "string",
