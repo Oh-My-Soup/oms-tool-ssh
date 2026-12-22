@@ -36,6 +36,7 @@ use crate::{
     ssh_config::SshConfigFile,
     transport::{
         ConfinedOpenSshTransport, OpenSshCommandBuilder, OpenSshExecutionMode, SshTransport,
+        installed_client::{default_agent, keyscan_program},
     },
     uri::resolve_ssh_uri,
 };
@@ -139,7 +140,7 @@ impl SshToolConfig {
     pub fn new(workspace_dir: impl Into<PathBuf>) -> Self {
         let ws = workspace_dir.into();
         let default_kh_path = ws.join(".oms_known_hosts");
-        let builder = OpenSshCommandBuilder::new("/usr/bin/ssh", default_kh_path);
+        let builder = OpenSshCommandBuilder::for_installed_client(default_kh_path);
         let transport = Arc::new(ConfinedOpenSshTransport::new(
             builder,
             ws.clone(),
@@ -166,15 +167,16 @@ impl SshToolConfig {
     }
 
     /// Use the installed OpenSSH client. Host keys must be in `known_hosts_file`. The login uses the
-    /// agent at `agent_sock` or the default identity files of the user.
+    /// agent at `agent_sock` or the default identity files of the user. On Windows, `None` stands
+    /// for the agent of the system.
     pub fn with_openssh_client(
         mut self,
         known_hosts_file: impl Into<PathBuf>,
         agent_sock: Option<String>,
     ) -> Self {
         let known_hosts_file = known_hosts_file.into();
-        let mut builder = OpenSshCommandBuilder::new("/usr/bin/ssh", &known_hosts_file);
-        if let Some(sock) = agent_sock {
+        let mut builder = OpenSshCommandBuilder::for_installed_client(&known_hosts_file);
+        if let Some(sock) = agent_sock.or_else(|| default_agent().map(str::to_owned)) {
             builder = builder.with_agent_sock(sock);
         }
         self.transport = Arc::new(
@@ -183,7 +185,7 @@ impl SshToolConfig {
                 self.workspace_dir.clone(),
                 OpenSshExecutionMode::CleanEnvProcess,
             )
-            .with_keyscan_program("/usr/bin/ssh-keyscan"),
+            .with_keyscan_program(keyscan_program()),
         );
         self.known_hosts_file = Some(known_hosts_file);
         self
@@ -762,7 +764,16 @@ impl SshTool {
         })?;
         let name = validate_session_name(raw_name)?;
 
-        let removed = self.lock_sessions().remove(&name);
+        let (removed, host_in_use) = {
+            let mut sessions = self.lock_sessions();
+            let removed = sessions.remove(&name);
+            let host_in_use = removed.as_ref().is_some_and(|closed| {
+                sessions
+                    .values()
+                    .any(|other| other.endpoint.is_same_host(&closed.endpoint))
+            });
+            (removed, host_in_use)
+        };
 
         let Some(record) = removed else {
             return Err(SshError::NotFound(format!(
@@ -781,10 +792,12 @@ impl SshTool {
                 .stop_forward(&record.endpoint, fwd)
                 .await;
         }
-        self.config
-            .transport
-            .close_connection(&record.endpoint)
-            .await?;
+        if !host_in_use {
+            self.config
+                .transport
+                .close_connection(&record.endpoint)
+                .await?;
+        }
 
         let text = format!("Disconnected \"{name}\" and forgot its credentials.");
         Ok(ToolOutput {

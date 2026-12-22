@@ -9,8 +9,8 @@ use std::{
 
 use async_trait::async_trait;
 use oms_confinement::{
-    CaptureEnd, CapturedOutput, ConfinementPolicy, StdioConfig, capture_output, spawn_clean_env,
-    spawn_confined_with_stdio,
+    CHILD_LOCALE, CaptureEnd, CapturedOutput, ConfinementPolicy, StdioConfig, capture_output,
+    spawn_clean_env, spawn_confined_with_stdio,
 };
 use oms_sdk::CancelSignal;
 
@@ -105,7 +105,7 @@ impl ConfinedOpenSshTransport {
                 "--".to_owned(),
                 validate_ssh_host(&endpoint.host)?,
             ],
-            clean_env: vec![("LC_ALL".to_owned(), "C.UTF-8".to_owned())],
+            clean_env: vec![("LC_ALL".to_owned(), CHILD_LOCALE.to_owned())],
         };
         let outcome = self
             .spawn_and_capture(

@@ -70,6 +70,7 @@ pub trait SshTransport: Send + Sync {
         cancel: &mut CancelSignal,
     ) -> Result<SshExecOutcome, SshError>;
 
-    /// Tear down the SSH connection and all associated tunnels for `endpoint`.
+    /// Tear down the SSH connection and all associated tunnels for the host of `endpoint`. Called
+    /// after the last session of the host was closed.
     async fn close_connection(&self, endpoint: &SshEndpoint) -> Result<(), SshError>;
 }

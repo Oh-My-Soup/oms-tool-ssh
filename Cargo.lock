@@ -259,8 +259,11 @@ name = "oms-confinement"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "oms-platform-user",
  "serde",
+ "sha2",
  "tokio",
+ "windows-sys",
 ]
 
 [[package]]
@@ -273,6 +276,15 @@ dependencies = [
  "sha2",
  "thiserror",
  "toml",
+]
+
+[[package]]
+name = "oms-platform-user"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tokio",
+ "windows-sys",
 ]
 
 [[package]]

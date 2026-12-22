@@ -973,7 +973,7 @@ async fn confined_protobuf_stdio_rpc_server_roundtrip() {
 // ============================================================================
 
 #[test]
-fn h8_openssh_builder_emits_dev_null_config_hardening_and_revalidates_known_hosts_and_forwards() {
+fn h8_openssh_builder_ignores_config_files_and_revalidates_known_hosts_and_forwards() {
     use oms_tool_ssh::{SshError, SshForwardType, SshPortForward};
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1006,16 +1006,13 @@ fn h8_openssh_builder_emits_dev_null_config_hardening_and_revalidates_known_host
         )
         .expect("hardened ssh build must succeed");
 
-    // Verify `-F /dev/null` pair and all mandatory hardening options are emitted!
+    // Verify the `-F none` pair and all mandatory hardening options are emitted!
     let f_pos = built
         .args
         .iter()
         .position(|arg| arg == "-F")
         .expect("-F must be emitted");
-    assert_eq!(
-        built.args.get(f_pos + 1).map(String::as_str),
-        Some("/dev/null")
-    );
+    assert_eq!(built.args.get(f_pos + 1).map(String::as_str), Some("none"));
 
     for required_opt in [
         "-oBatchMode=yes",
@@ -1036,13 +1033,8 @@ fn h8_openssh_builder_emits_dev_null_config_hardening_and_revalidates_known_host
         );
     }
 
-    // Reject whitespace or quotes in `known_hosts_file`
-    for bad_kh in [
-        "/tmp/known hosts",
-        "/tmp/known'hosts",
-        "/tmp/known\"hosts",
-        "/tmp/known\nhosts",
-    ] {
+    // Reject a `known_hosts_file` that could end its option
+    for bad_kh in ["/tmp/known\"hosts", "/tmp/known\nhosts"] {
         let bad_builder = OpenSshCommandBuilder::new("/usr/bin/ssh", bad_kh);
         let err = bad_builder
             .build(&endpoint, &AuthMethod::Agent, &[], None, None)
@@ -1390,12 +1382,14 @@ async fn openssh_transport_refuses_key_and_password_handles() {
         }
     }
 
+    #[cfg(unix)] // Windows has no program like `echo`.
     transport
         .open_connection(&endpoint, &AuthMethod::Agent, true)
         .await
         .expect("agent auth is still accepted");
 }
 
+#[cfg(unix)] // Windows has no program like `echo`.
 #[tokio::test]
 async fn openssh_transport_port_forward_fails_and_is_not_recorded() {
     let tmp = tempfile::tempdir().expect("tempdir");

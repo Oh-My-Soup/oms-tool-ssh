@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::{fs, path::Path, process::Command, sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc};
 
 use oms_contracts::{
     BranchId, CapabilitySpec, LogicalCallId, SessionId, ToolInvocation, ToolOutput, TurnId,
@@ -11,9 +11,8 @@ use oms_sdk::{
     CancelSignal, DenyAllHostCapProxy, ProgressReporter, SdkError, Tool, ToolExecutionContext,
 };
 use oms_tool_ssh::{
-    ConfinedOpenSshTransport, KnownHostsStore, MockSshTransport, OpenSshCommandBuilder,
-    OpenSshExecutionMode, PresentedHostKey, SSH_TOOL_ID, SshExecOutcome, SshHostInfo, SshTool,
-    SshToolConfig,
+    KnownHostsStore, MockSshTransport, PresentedHostKey, SSH_TOOL_ID, SshExecOutcome, SshHostInfo,
+    SshTool, SshToolConfig,
 };
 use serde_json::{Value, json};
 
@@ -206,85 +205,6 @@ async fn a_command_that_may_still_run_is_not_reported_as_failed() {
     assert!(bad.is_error);
 }
 
-/// Another process writes the file, so that no thread of this test can hold it open for writing.
-fn write_program(path: &Path, body: &str) {
-    let status = Command::new("/bin/sh")
-        .args([
-            "-c",
-            r#"printf '#!/bin/sh\n%s\n' "$2" > "$1" && chmod 700 "$1""#,
-            "sh",
-        ])
-        .arg(path)
-        .arg(body)
-        .status()
-        .expect("run sh");
-    assert!(status.success());
-}
-
-#[tokio::test]
-async fn host_keys_are_asked_from_the_server_and_compared_with_the_users_file() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let known_hosts = tmp.path().join("known_hosts");
-    let key = PresentedHostKey::ed25519_from_raw_32([7; 32]);
-    let other_key = PresentedHostKey::ed25519_from_raw_32([8; 32]);
-    let keyscan = tmp.path().join("keyscan");
-    write_program(
-        &keyscan,
-        &format!(
-            "echo '# h.example:22 SSH-2.0'\necho '{}'",
-            key.to_known_hosts_line("h.example", 22)
-        ),
-    );
-    let client = tmp.path().join("client");
-    write_program(&client, "echo Linux");
-    let mut config = SshToolConfig::new(tmp.path()).with_transport(Arc::new(
-        ConfinedOpenSshTransport::new(
-            OpenSshCommandBuilder::new(&client, &known_hosts),
-            tmp.path(),
-            OpenSshExecutionMode::CleanEnvProcess,
-        )
-        .with_keyscan_program(&keyscan),
-    ));
-    config.known_hosts_file = Some(known_hosts.clone());
-    let tool = SshTool::new(config);
-    let connect = || {
-        call(
-            &tool,
-            json!({ "op": "connect", "host": "h.example", "name": "h" }),
-        )
-    };
-
-    let unknown = connect().await.expect_err("no known_hosts file yet");
-    assert!(unknown.to_string().contains("UnknownHostKey"), "{unknown}");
-
-    fs::write(&known_hosts, other_key.to_known_hosts_line("h.example", 22)).expect("write");
-    let changed = connect().await.expect_err("another key is pinned");
-    assert!(changed.to_string().contains("HostKeyMismatch"), "{changed}");
-
-    // The name as OpenSSH writes it with `HashKnownHosts yes`.
-    let plain_line = key.to_known_hosts_line("h.example", 22);
-    let key_fields = plain_line.strip_prefix("h.example ").expect("host field");
-    fs::write(
-        &known_hosts,
-        format!(
-            "sk-host.example sk-ssh-ed25519@openssh.com AAAA\n\
-             |1|MDEyMzQ1Njc4OWFiY2RlZmdoaWo=|V4ITEE9izMgT3rMdAVCb/LXtfy8= {key_fields}\n"
-        ),
-    )
-    .expect("write");
-    connect().await.expect("the pinned key");
-    tokio::time::timeout(
-        Duration::from_secs(20),
-        call(
-            &tool,
-            json!({ "op": "exec", "name": "h", "command": "uname" }),
-        ),
-    )
-    .await
-    .expect("in time")
-    .expect("exec");
-}
-
 #[test]
 fn a_hashed_name_matches_only_its_host_and_port() {
     let key = PresentedHostKey::ed25519_from_raw_32([7; 32]);
@@ -297,4 +217,158 @@ fn a_hashed_name_matches_only_its_host_and_port() {
     assert!(store.verify_host_key("H.example", 2222, &key).is_ok());
     assert!(store.verify_host_key("h.example", 22, &key).is_err());
     assert!(store.verify_host_key("i.example", 2222, &key).is_err());
+}
+
+#[cfg(unix)] // Shell scripts stand in for OpenSSH.
+mod with_stand_ins {
+    use std::{fs, process::Command, time::Duration};
+
+    use oms_tool_ssh::{ConfinedOpenSshTransport, OpenSshCommandBuilder, OpenSshExecutionMode};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_closed_session_leaves_the_host_scan_to_the_others() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let known_hosts = tmp.path().join("known_hosts");
+        let key = PresentedHostKey::ed25519_from_raw_32([7; 32]);
+        let line = key.to_known_hosts_line("h.example", 22);
+        fs::write(&known_hosts, &line).expect("write");
+        let scans = tmp.path().join("scans");
+        let keyscan = tmp.path().join("keyscan");
+        write_program(
+            &keyscan,
+            &format!("echo scan >> '{}'\necho '{line}'", scans.display()),
+        );
+        let client = tmp.path().join("client");
+        write_program(&client, "echo Linux");
+        let mut config = SshToolConfig::new(tmp.path()).with_transport(Arc::new(
+            ConfinedOpenSshTransport::new(
+                OpenSshCommandBuilder::new(&client, &known_hosts),
+                tmp.path(),
+                OpenSshExecutionMode::CleanEnvProcess,
+            )
+            .with_keyscan_program(&keyscan),
+        ));
+        config.known_hosts_file = Some(known_hosts);
+        let tool = SshTool::new(config);
+        let scan_count = || {
+            fs::read_to_string(&scans)
+                .expect("read scans")
+                .lines()
+                .count()
+        };
+
+        for name in ["a", "b"] {
+            call(
+                &tool,
+                json!({ "op": "connect", "host": "h.example", "name": name }),
+            )
+            .await
+            .expect("connect");
+        }
+        let before = scan_count();
+        call(&tool, json!({ "op": "disconnect", "name": "a" }))
+            .await
+            .expect("disconnect");
+        for _ in 0..2 {
+            call(
+                &tool,
+                json!({ "op": "exec", "name": "b", "command": "uname" }),
+            )
+            .await
+            .expect("exec");
+        }
+        assert_eq!(scan_count(), before, "the open session needs no new scan");
+
+        call(&tool, json!({ "op": "disconnect", "name": "b" }))
+            .await
+            .expect("disconnect");
+        call(
+            &tool,
+            json!({ "op": "connect", "host": "h.example", "name": "c" }),
+        )
+        .await
+        .expect("connect");
+        assert_eq!(scan_count(), before + 1, "a new session scans again");
+    }
+
+    /// Another process writes the file, so that no thread of this test can hold it open for writing.
+    fn write_program(path: &Path, body: &str) {
+        let status = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"printf '#!/bin/sh\n%s\n' "$2" > "$1" && chmod 700 "$1""#,
+                "sh",
+            ])
+            .arg(path)
+            .arg(body)
+            .status()
+            .expect("run sh");
+        assert!(status.success());
+    }
+
+    #[tokio::test]
+    async fn host_keys_are_asked_from_the_server_and_compared_with_the_users_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let known_hosts = tmp.path().join("known_hosts");
+        let key = PresentedHostKey::ed25519_from_raw_32([7; 32]);
+        let other_key = PresentedHostKey::ed25519_from_raw_32([8; 32]);
+        let keyscan = tmp.path().join("keyscan");
+        write_program(
+            &keyscan,
+            &format!(
+                "echo '# h.example:22 SSH-2.0'\necho '{}'",
+                key.to_known_hosts_line("h.example", 22)
+            ),
+        );
+        let client = tmp.path().join("client");
+        write_program(&client, "echo Linux");
+        let mut config = SshToolConfig::new(tmp.path()).with_transport(Arc::new(
+            ConfinedOpenSshTransport::new(
+                OpenSshCommandBuilder::new(&client, &known_hosts),
+                tmp.path(),
+                OpenSshExecutionMode::CleanEnvProcess,
+            )
+            .with_keyscan_program(&keyscan),
+        ));
+        config.known_hosts_file = Some(known_hosts.clone());
+        let tool = SshTool::new(config);
+        let connect = || {
+            call(
+                &tool,
+                json!({ "op": "connect", "host": "h.example", "name": "h" }),
+            )
+        };
+
+        let unknown = connect().await.expect_err("no known_hosts file yet");
+        assert!(unknown.to_string().contains("UnknownHostKey"), "{unknown}");
+
+        fs::write(&known_hosts, other_key.to_known_hosts_line("h.example", 22)).expect("write");
+        let changed = connect().await.expect_err("another key is pinned");
+        assert!(changed.to_string().contains("HostKeyMismatch"), "{changed}");
+
+        // The name as OpenSSH writes it with `HashKnownHosts yes`.
+        let plain_line = key.to_known_hosts_line("h.example", 22);
+        let key_fields = plain_line.strip_prefix("h.example ").expect("host field");
+        fs::write(
+            &known_hosts,
+            format!(
+                "sk-host.example sk-ssh-ed25519@openssh.com AAAA\n\
+                 |1|MDEyMzQ1Njc4OWFiY2RlZmdoaWo=|V4ITEE9izMgT3rMdAVCb/LXtfy8= {key_fields}\n"
+            ),
+        )
+        .expect("write");
+        connect().await.expect("the pinned key");
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            call(
+                &tool,
+                json!({ "op": "exec", "name": "h", "command": "uname" }),
+            ),
+        )
+        .await
+        .expect("in time")
+        .expect("exec");
+    }
 }

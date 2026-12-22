@@ -37,6 +37,11 @@ impl SshEndpoint {
         format!("{user_prefix}{host_part}{port_suffix}")
     }
 
+    /// Whether both lead to the same server, also with other users.
+    pub(crate) fn is_same_host(&self, other: &Self) -> bool {
+        self.port == other.port && self.host.eq_ignore_ascii_case(&other.host)
+    }
+
     /// Canonical `tcp://host:port` origin used for [`oms_contracts::CapabilitySpec::NetworkConnect`] matching.
     pub fn network_origin(&self) -> String {
         let host_part = if self.host.contains(':') && !self.host.starts_with('[') {

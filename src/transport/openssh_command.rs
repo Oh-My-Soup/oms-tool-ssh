@@ -2,6 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
+use oms_confinement::CHILD_LOCALE;
+
+use super::installed_client::{NULL_DEVICE, ssh_program};
 use crate::{
     auth::AuthMethod,
     endpoint::SshEndpoint,
@@ -23,8 +26,9 @@ pub struct BuiltOpenSshCommand {
 /// Hardened OpenSSH `ssh` command-line builder enforcing:
 /// - `-oBatchMode=yes`
 /// - `-oStrictHostKeyChecking=yes`
+/// - `-F none`, so that no `ssh_config` file is read
 /// - `-oUserKnownHostsFile=<verified_path>`
-/// - `-oGlobalKnownHostsFile=/dev/null`
+/// - `-oGlobalKnownHostsFile=` with the null device
 /// - `-oProxyCommand=none`
 /// - `-oPermitLocalCommand=no`
 /// - `-oForwardAgent=no`
@@ -39,6 +43,11 @@ pub struct OpenSshCommandBuilder {
 }
 
 impl OpenSshCommandBuilder {
+    /// Commands for the OpenSSH client that is installed on this system.
+    pub fn for_installed_client(known_hosts_file: impl Into<PathBuf>) -> Self {
+        Self::new(ssh_program(), known_hosts_file)
+    }
+
     pub fn new(ssh_program: impl Into<PathBuf>, known_hosts_file: impl Into<PathBuf>) -> Self {
         Self {
             ssh_program: ssh_program.into(),
@@ -81,28 +90,15 @@ impl OpenSshCommandBuilder {
             }
         }
 
-        let kh_str = self.known_hosts_file.to_str().ok_or_else(|| {
-            SshError::InvalidArgument("known_hosts path must be valid UTF-8".to_owned())
-        })?;
-        validate_no_control_chars(kh_str, "known_hosts_file")?;
-        if kh_str.is_empty()
-            || kh_str
-                .chars()
-                .any(|ch| ch.is_whitespace() || ch == '\'' || ch == '"')
-        {
-            return Err(SshError::OptionInjectionBlocked(
-                "known_hosts_file must be non-empty and must not contain whitespace or quotes"
-                    .to_owned(),
-            ));
-        }
+        let known_hosts = known_hosts_value(&self.known_hosts_file)?;
 
         let mut args = vec![
             "-F".to_owned(),
-            "/dev/null".to_owned(),
+            "none".to_owned(),
             "-oBatchMode=yes".to_owned(),
             "-oStrictHostKeyChecking=yes".to_owned(),
-            format!("-oUserKnownHostsFile={kh_str}"),
-            "-oGlobalKnownHostsFile=/dev/null".to_owned(),
+            format!("-oUserKnownHostsFile={known_hosts}"),
+            format!("-oGlobalKnownHostsFile={NULL_DEVICE}"),
             "-oProxyCommand=none".to_owned(),
             "-oProxyJump=none".to_owned(),
             "-oPermitLocalCommand=no".to_owned(),
@@ -178,8 +174,8 @@ impl OpenSshCommandBuilder {
         }
 
         let mut clean_env = vec![
-            ("LANG".to_owned(), "C.UTF-8".to_owned()),
-            ("LC_ALL".to_owned(), "C.UTF-8".to_owned()),
+            ("LANG".to_owned(), CHILD_LOCALE.to_owned()),
+            ("LC_ALL".to_owned(), CHILD_LOCALE.to_owned()),
             ("TERM".to_owned(), "dumb".to_owned()),
         ];
         if matches!(auth, AuthMethod::Agent) {
@@ -193,5 +189,69 @@ impl OpenSshCommandBuilder {
             args,
             clean_env,
         })
+    }
+}
+
+/// The path as the value of an `ssh_config` option. OpenSSH splits it at whitespace unless it is in
+/// double quotes, and replaces `%` sequences and `${NAME}`.
+fn known_hosts_value(file: &Path) -> Result<String, SshError> {
+    let path = file.to_str().ok_or_else(|| {
+        SshError::InvalidArgument("known_hosts path must be valid UTF-8".to_owned())
+    })?;
+    validate_no_control_chars(path, "known_hosts_file")?;
+    // Windows takes both separators, but `\` can escape the next character.
+    let path = if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.to_owned()
+    };
+    let needs_quotes = path.contains(|ch: char| ch.is_whitespace() || ch == '\'');
+    if path.is_empty()
+        || path.contains('"')
+        || path.contains("${")
+        || (needs_quotes && path.contains('\\'))
+    {
+        return Err(SshError::OptionInjectionBlocked(
+            "known_hosts_file must be non-empty and must not contain double quotes or `${`, nor a backslash together with whitespace or a single quote"
+                .to_owned(),
+        ));
+    }
+    let path = path.replace('%', "%%");
+    Ok(if needs_quotes {
+        format!("\"{path}\"")
+    } else {
+        path
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn known_hosts_paths_keep_their_meaning_in_an_option() {
+        for (path, value) in [
+            ("/home/user/.ssh/known_hosts", "/home/user/.ssh/known_hosts"),
+            (
+                "/home/first last/known_hosts",
+                "\"/home/first last/known_hosts\"",
+            ),
+            ("/home/o'neil/known_hosts", "\"/home/o'neil/known_hosts\""),
+            ("/home/100%d/known_hosts", "/home/100%%d/known_hosts"),
+        ] {
+            assert_eq!(known_hosts_value(Path::new(path)).unwrap(), value);
+        }
+        for path in ["", "/a\"b", "/a\nb", "/${HOME}/a"] {
+            assert!(known_hosts_value(Path::new(path)).is_err(), "{path:?}");
+        }
+        let with_backslash = known_hosts_value(Path::new(r"C:\Users\First Last\known_hosts"));
+        if cfg!(windows) {
+            assert_eq!(
+                with_backslash.unwrap(),
+                "\"C:/Users/First Last/known_hosts\""
+            );
+        } else {
+            assert!(with_backslash.is_err());
+        }
     }
 }

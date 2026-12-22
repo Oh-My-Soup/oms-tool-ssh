@@ -127,7 +127,7 @@ fn main() -> ExitCode {
     } else {
         OpenSshExecutionMode::CleanEnvProcess
     };
-    let builder = OpenSshCommandBuilder::new("/usr/bin/ssh", kh_file);
+    let builder = OpenSshCommandBuilder::for_installed_client(kh_file);
     let transport = Arc::new(ConfinedOpenSshTransport::new(
         builder,
         opts.workspace_dir.clone(),

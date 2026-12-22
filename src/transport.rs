@@ -2,6 +2,7 @@
 //! `-oBatchMode=yes`, `-oStrictHostKeyChecking=yes`, `-oProxyCommand=none`, `-oPermitLocalCommand=no`,
 //! clean env), OS-confined [`ConfinedOpenSshTransport`], and deterministic [`MockSshTransport`].
 
+pub(crate) mod installed_client;
 mod mock;
 mod openssh_command;
 mod openssh_process;
