@@ -28,6 +28,15 @@ pub trait SshTransport: Send + Sync {
     /// SHA-256 fingerprint verification prior to authentication or command execution.
     async fn fetch_host_key(&self, endpoint: &SshEndpoint) -> Result<PresentedHostKey, SshError>;
 
+    /// All host keys of the server, one per key type. The default is the one key of
+    /// [`Self::fetch_host_key`].
+    async fn fetch_host_keys(
+        &self,
+        endpoint: &SshEndpoint,
+    ) -> Result<Vec<PresentedHostKey>, SshError> {
+        Ok(vec![self.fetch_host_key(endpoint).await?])
+    }
+
     /// Establish/verify an SSH session and return probed remote OS/shell metadata.
     async fn open_connection(
         &self,

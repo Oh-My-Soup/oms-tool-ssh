@@ -55,6 +55,27 @@ pub struct SshPortForward {
     pub target_port: Option<u16>,
 }
 
+impl SshPortForward {
+    /// Host and port that a local forward reaches from the server. `None` for loopback targets and
+    /// other kinds of forward. An IPv6 host has brackets.
+    pub(crate) fn remote_target(&self) -> Option<(String, u16)> {
+        let (host, port) = (self.target_host.as_deref()?, self.target_port?);
+        if self.forward_type != SshForwardType::Local || is_loopback_host(host) {
+            return None;
+        }
+        let bare = host
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .unwrap_or(host);
+        let host = if bare.contains(':') {
+            format!("[{bare}]")
+        } else {
+            bare.to_owned()
+        };
+        Some((host, port))
+    }
+}
+
 /// Structured port-forward parameters matching upstream `SshParams`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructuredForwardInput {

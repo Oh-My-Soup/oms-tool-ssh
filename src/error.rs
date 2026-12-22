@@ -1,6 +1,7 @@
 //! Typed errors of the SSH tool and their mapping to [`SdkError`].
 
-use oms_sdk::SdkError;
+use oms_sdk::{SdkError, sanitize_terminal_text};
+use oms_wire::WireError;
 use thiserror::Error;
 
 /// Typed security, validation, host-key, and transport errors inside `oms-tool-ssh`.
@@ -22,7 +23,7 @@ pub enum SshError {
     RawSecretRejected(String),
 
     #[error(
-        "UnknownHostKey: host `{host}:{port}` has no pinned entry in verified known_hosts (TOFU disabled; fail-closed)"
+        "UnknownHostKey: host `{host}:{port}` has no pinned entry in known_hosts. New hosts are never trusted automatically: the user must check the host key and add it, for example by connecting once with `ssh`"
     )]
     UnknownHostKey { host: String, port: u16 },
 
@@ -47,6 +48,14 @@ pub enum SshError {
 
     #[error("SSH transport error: {0}")]
     Transport(String),
+
+    /// A remote command did not end in time. It may still run.
+    #[error("SSH command timed out: {0}")]
+    TimedOut(String),
+
+    /// The connection ended while a remote command ran. It may still run.
+    #[error("SSH connection lost: {0}")]
+    ConnectionLost(String),
 }
 
 impl From<SshError> for SdkError {
@@ -62,7 +71,12 @@ impl From<SshError> for SdkError {
             | SshError::RevokedHostKey { .. }
             | SshError::HostKeyMismatch { .. }) => SdkError::CapabilityDenied(host_err.to_string()),
             SshError::Cancelled(msg) => SdkError::Cancelled(msg),
-            SshError::Transport(msg) => SdkError::Internal(msg),
+            // It can quote the error output of the remote host.
+            SshError::Transport(msg) => SdkError::Internal(sanitize_terminal_text(&msg)),
+            SshError::TimedOut(msg) => SdkError::TimedOut(sanitize_terminal_text(&msg)),
+            SshError::ConnectionLost(msg) => {
+                SdkError::ConnectionLost(WireError::ConnectionClosed(sanitize_terminal_text(&msg)))
+            }
         }
     }
 }

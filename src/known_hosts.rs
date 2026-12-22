@@ -2,7 +2,9 @@
 //! (Ed25519, ECDSA-nistp256/384/521, RSA) with zero Trust-On-First-Use (MITM fail-closed).
 
 use base64::Engine as _;
+use hmac::{Hmac, Mac as _};
 use serde::{Deserialize, Serialize};
+use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
 use crate::{endpoint::DEFAULT_SSH_PORT, error::SshError, host_glob::host_glob_matches};
@@ -129,9 +131,36 @@ pub struct VerifiedHostKey {
     pub sha256_fingerprint: String,
 }
 
+/// Host name of a `HashKnownHosts` line: `|1|<base64 salt>|<base64 HMAC-SHA1>`.
+#[derive(Debug, Clone)]
+struct HashedHost {
+    salt: Vec<u8>,
+    mac: Vec<u8>,
+}
+
+impl HashedHost {
+    fn parse(field: &str) -> Option<Self> {
+        let (salt, mac) = field.strip_prefix("|1|")?.split_once('|')?;
+        let decode = |part: &str| base64::engine::general_purpose::STANDARD.decode(part).ok();
+        Some(Self {
+            salt: decode(salt)?,
+            mac: decode(mac)?,
+        })
+    }
+
+    fn matches(&self, host: &str, port: u16) -> bool {
+        Hmac::<Sha1>::new_from_slice(&self.salt).is_ok_and(|mut hasher| {
+            hasher.update(canonical_known_host_pattern(host, port).as_bytes());
+            hasher.verify_slice(&self.mac).is_ok()
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 struct KnownHostEntry {
+    /// Empty if the host name is hashed.
     host_patterns: Vec<String>,
+    hashed_host: Option<HashedHost>,
     algorithm: String,
     sha256_fingerprint: String,
     revoked: bool,
@@ -155,10 +184,19 @@ impl KnownHostsStore {
 
     /// Parse standard OpenSSH `known_hosts` file contents.
     ///
-    /// A marker other than `@revoked` or `@cert-authority` is an error. Hashed host names cannot be
-    /// matched: a hashed pin is skipped, and a hashed `@revoked` entry refuses its key for every host.
-    /// A hashed `@revoked` entry with an unsupported key type is skipped.
+    /// A marker other than `@revoked` or `@cert-authority` is an error. A hashed `@revoked` entry
+    /// refuses its key for every host, or is skipped if its key type is not supported.
     pub fn parse_known_hosts(content: &str) -> Result<Self, SshError> {
+        Self::parse_lines(content, false)
+    }
+
+    /// Like [`Self::parse_known_hosts`], for a file that OpenSSH itself maintains: a pin with a key
+    /// type that is not supported here is skipped, because it cannot match any key.
+    pub fn parse_user_known_hosts(content: &str) -> Result<Self, SshError> {
+        Self::parse_lines(content, true)
+    }
+
+    fn parse_lines(content: &str, skip_unsupported_pins: bool) -> Result<Self, SshError> {
         let mut store = Self::new();
         for (idx, raw_line) in content.lines().enumerate() {
             let line_no = idx + 1;
@@ -196,12 +234,16 @@ impl KnownHostsStore {
                 continue;
             }
             let hashed_host = hosts_token.starts_with("|1|");
-            if hashed_host && !revoked {
-                // Hashed HMAC-SHA1 hostnames cannot be matched without plain host pattern or salt HMAC;
-                // skip unindexed hashed lines rather than trusting blindly.
-                continue;
-            }
-            // The host of a hashed revocation is unknown, so its key is refused for all hosts.
+            let hashed_pin = if hashed_host && !revoked {
+                let Some(pin) = HashedHost::parse(hosts_token) else {
+                    // It names no host, so it can trust none.
+                    continue;
+                };
+                Some(pin)
+            } else {
+                None
+            };
+            // A hashed revocation refuses its key for all hosts.
             let hosts_token = if hashed_host { "*" } else { hosts_token };
 
             let alg = parts.next().ok_or_else(|| {
@@ -209,8 +251,10 @@ impl KnownHostsStore {
                     "missing key algorithm in known_hosts line {line_no}"
                 ))
             })?;
-            if hashed_host && canonical_wire_key_type(alg).is_none() {
-                // `PresentedHostKey` refuses these key types, so there is nothing to revoke.
+            if (hashed_host || (skip_unsupported_pins && !revoked))
+                && canonical_wire_key_type(alg).is_none()
+            {
+                // `PresentedHostKey` refuses these key types, so there is nothing to pin or revoke.
                 continue;
             }
             let b64_key = parts.next().ok_or_else(|| {
@@ -233,7 +277,12 @@ impl KnownHostsStore {
             }
 
             store.entries.push(KnownHostEntry {
-                host_patterns,
+                host_patterns: if hashed_pin.is_some() {
+                    Vec::new()
+                } else {
+                    host_patterns
+                },
+                hashed_host: hashed_pin,
                 algorithm: parsed_key.algorithm,
                 sha256_fingerprint: parsed_key.sha256_fingerprint,
                 revoked,
@@ -247,6 +296,7 @@ impl KnownHostsStore {
         let pattern = canonical_known_host_pattern(host, port);
         self.entries.push(KnownHostEntry {
             host_patterns: vec![pattern],
+            hashed_host: None,
             algorithm: key.algorithm.clone(),
             sha256_fingerprint: key.sha256_fingerprint.clone(),
             revoked: false,
@@ -284,6 +334,7 @@ impl KnownHostsStore {
         let pattern = canonical_known_host_pattern(host, port);
         self.entries.push(KnownHostEntry {
             host_patterns: vec![pattern],
+            hashed_host: None,
             algorithm: wire_alg.to_owned(),
             sha256_fingerprint: format!(
                 "SHA256:{}",
@@ -309,7 +360,11 @@ impl KnownHostsStore {
         let mut matched_valid = false;
 
         for entry in &self.entries {
-            if !known_host_patterns_match(&entry.host_patterns, host, port, entry.revoked) {
+            let names_host = entry.hashed_host.as_ref().map_or_else(
+                || known_host_patterns_match(&entry.host_patterns, host, port, entry.revoked),
+                |hashed| hashed.matches(host, port),
+            );
+            if !names_host {
                 continue;
             }
             if entry.revoked {

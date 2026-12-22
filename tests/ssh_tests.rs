@@ -58,6 +58,7 @@ fn make_ctx(call_id: u64) -> ToolExecutionContext {
         host_caps: Arc::new(DenyAllHostCapProxy::new("unused in ssh test")),
         progress: ProgressReporter::noop(LogicalCallId::new(call_id)),
         cancel: CancelSignal::never(),
+        earlier_settled: oms_sdk::EarlierSettled::default(),
     }
 }
 
@@ -1545,4 +1546,61 @@ async fn ssh_config_hostname_expands_percent_h_and_refuses_other_tokens_per_host
             "`HostName {bad_hostname}` must be rejected"
         );
     }
+}
+
+#[tokio::test]
+async fn exec_output_contains_no_terminal_control_sequences() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let key = PresentedHostKey::ed25519_from_raw_32([0x33; 32]);
+    let known_hosts =
+        KnownHostsStore::parse_known_hosts(&key.to_known_hosts_line("prod.example.com", 22))
+            .expect("parse known_hosts");
+    let mock = MockSshTransport::new();
+    mock.register_host("prod.example.com", 22, key, SshHostInfo::linux_bash());
+    mock.set_command_response(
+        "prod.example.com",
+        22,
+        "ls --color=always",
+        SshExecOutcome {
+            exit_code: Some(1),
+            // The last sequence is not finished.
+            stdout: "\x1b[34msrc\x1b[0m\tdone\n\x1b]0;title".to_owned(),
+            stderr: "\x1b[31mdenied\x1b[0m\n".to_owned(),
+            timed_out: false,
+            truncated: true,
+        },
+    );
+    let tool = SshTool::new(
+        SshToolConfig::new(tmp.path())
+            .with_known_hosts(known_hosts)
+            .with_transport(Arc::new(mock)),
+    );
+    let run = |call_id: u64, args: serde_json::Value| {
+        tool.execute(
+            make_invocation_with_caps(call_id, args, vec![tcp_cap("prod.example.com", 22)]),
+            make_ctx(call_id),
+        )
+    };
+    run(
+        1,
+        serde_json::json!({ "op": "connect", "host": "prod.example.com", "name": "prod" }),
+    )
+    .await
+    .expect("connect");
+    let result = run(
+        2,
+        serde_json::json!({ "op": "exec", "name": "prod", "command": "ls --color=always" }),
+    )
+    .await
+    .expect("exec");
+
+    assert_eq!(result.details_json["stdout"], "src\tdone\n");
+    assert_eq!(result.details_json["stderr"], "denied\n");
+    let ContentBlock::Text { text } = &result.content_blocks[0] else {
+        panic!("expected text block");
+    };
+    assert!(
+        text.starts_with("src\tdone\n[stderr]\ndenied\n[output truncated"),
+        "got {text:?}"
+    );
 }

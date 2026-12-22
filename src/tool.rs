@@ -5,7 +5,7 @@
 
 use std::{
     collections::BTreeMap,
-    fmt,
+    fmt, fs, io,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
@@ -13,11 +13,11 @@ use std::{
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ApprovalSeverity, CapabilitySpec, ContentBlock, MountMode, NetworkProtocol, RedirectPolicy,
-    ResourceHandleId, SchedulingClass, SecretHandleId, SpeculationClass, ToolDescriptor,
-    ToolInvocation, ToolOutput,
+    ApprovalSeverity, CapabilitySpec, ConflictFootprint, ContentBlock, MountMode, NetworkProtocol,
+    RedirectPolicy, ResourceHandleId, SchedulingClass, SecretHandleId, SpeculationClass,
+    ToolDescriptor, ToolInvocation, ToolOutput,
 };
-use oms_sdk::{SdkError, Tool, ToolExecutionContext, is_bidi_control};
+use oms_sdk::{SdkError, Tool, ToolExecutionContext, is_bidi_control, sanitize_terminal_text};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -90,6 +90,11 @@ pub struct SshToolConfig {
     pub workspace_dir: PathBuf,
     /// Mandatory verified `known_hosts` store (empty store rejects all hosts fail-closed!).
     pub known_hosts: Arc<KnownHostsStore>,
+    /// File that is read on each check and replaces `known_hosts`, so that a host the user adds
+    /// works without a restart. A missing file has no entries.
+    pub known_hosts_file: Option<PathBuf>,
+    /// The only hosts that may be contacted, whatever is granted. `None` leaves it to the grants.
+    pub allowed_hosts: Option<Vec<String>>,
     /// Optional parsed `~/.ssh/config` host alias definitions.
     pub ssh_config: Option<Arc<SshConfigFile>>,
     /// Pluggable SSH client transport (confined OpenSSH binary or deterministic mock transport).
@@ -143,6 +148,8 @@ impl SshToolConfig {
         Self {
             workspace_dir: ws,
             known_hosts: Arc::new(KnownHostsStore::new()),
+            known_hosts_file: None,
+            allowed_hosts: None,
             ssh_config: None,
             transport,
             forward_policy: PortForwardPolicy::default(),
@@ -155,6 +162,36 @@ impl SshToolConfig {
 
     pub fn with_known_hosts(mut self, store: KnownHostsStore) -> Self {
         self.known_hosts = Arc::new(store);
+        self
+    }
+
+    /// Use the installed OpenSSH client. Host keys must be in `known_hosts_file`. The login uses the
+    /// agent at `agent_sock` or the default identity files of the user.
+    pub fn with_openssh_client(
+        mut self,
+        known_hosts_file: impl Into<PathBuf>,
+        agent_sock: Option<String>,
+    ) -> Self {
+        let known_hosts_file = known_hosts_file.into();
+        let mut builder = OpenSshCommandBuilder::new("/usr/bin/ssh", &known_hosts_file);
+        if let Some(sock) = agent_sock {
+            builder = builder.with_agent_sock(sock);
+        }
+        self.transport = Arc::new(
+            ConfinedOpenSshTransport::new(
+                builder,
+                self.workspace_dir.clone(),
+                OpenSshExecutionMode::CleanEnvProcess,
+            )
+            .with_keyscan_program("/usr/bin/ssh-keyscan"),
+        );
+        self.known_hosts_file = Some(known_hosts_file);
+        self
+    }
+
+    /// Contact only these hosts, each written as `host` (port 22) or `host:port`.
+    pub fn with_only_hosts(mut self, hosts: Vec<String>) -> Self {
+        self.allowed_hosts = Some(hosts);
         self
     }
 
@@ -327,6 +364,20 @@ fn collect_requested_forwards(input: &SshToolInput) -> Result<Vec<SshPortForward
     Ok(out)
 }
 
+/// What a call contacts, worked out without I/O.
+struct CallTarget {
+    endpoint: SshEndpoint,
+    session_name: String,
+    auth: AuthMethod,
+    /// Port forwards that the call opens.
+    forwards: Vec<SshPortForward>,
+}
+
+fn parse_input(arguments: &serde_json::Value) -> Result<SshToolInput, SdkError> {
+    SshToolInput::deserialize(arguments)
+        .map_err(|error| SdkError::InvalidArgument(format!("invalid ssh tool arguments: {error}")))
+}
+
 fn shell_single_quote(path: &str) -> String {
     format!("'{}'", path.replace('\'', "'\\''"))
 }
@@ -379,13 +430,60 @@ impl SshTool {
             .collect()
     }
 
+    fn current_known_hosts(&self) -> Result<Arc<KnownHostsStore>, SshError> {
+        let Some(path) = &self.config.known_hosts_file else {
+            return Ok(Arc::clone(&self.config.known_hosts));
+        };
+        let content = match fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(error) => {
+                return Err(SshError::Transport(format!(
+                    "cannot read known_hosts file `{}`: {error}",
+                    path.display()
+                )));
+            }
+        };
+        KnownHostsStore::parse_user_known_hosts(&content).map(Arc::new)
+    }
+
+    /// One pinned key is enough, but a revoked key refuses the host.
     async fn verify_endpoint_host_key(&self, endpoint: &SshEndpoint) -> Result<String, SshError> {
-        let presented = self.config.transport.fetch_host_key(endpoint).await?;
-        let verified =
-            self.config
-                .known_hosts
-                .verify_host_key(&endpoint.host, endpoint.port, &presented)?;
-        Ok(verified.sha256_fingerprint)
+        let known_hosts = self.current_known_hosts()?;
+        let mut fingerprint = None;
+        let mut refusal = SshError::UnknownHostKey {
+            host: endpoint.host.clone(),
+            port: endpoint.port,
+        };
+        for presented in self.config.transport.fetch_host_keys(endpoint).await? {
+            match known_hosts.verify_host_key(&endpoint.host, endpoint.port, &presented) {
+                Ok(verified) => {
+                    fingerprint.get_or_insert(verified.sha256_fingerprint);
+                }
+                Err(error @ SshError::RevokedHostKey { .. }) => return Err(error),
+                Err(error) => refusal = error,
+            }
+        }
+        fingerprint.ok_or(refusal)
+    }
+
+    fn check_host_allowed(&self, endpoint: &SshEndpoint) -> Result<(), SshError> {
+        let Some(allowed) = &self.config.allowed_hosts else {
+            return Ok(());
+        };
+        let is_allowed = allowed.iter().any(|entry| {
+            parse_ssh_destination(entry).is_ok_and(|host| {
+                host.host.eq_ignore_ascii_case(&endpoint.host)
+                    && host.port.unwrap_or(DEFAULT_SSH_PORT) == endpoint.port
+            })
+        });
+        if is_allowed {
+            return Ok(());
+        }
+        Err(SshError::CapabilityDenied(format!(
+            "`{}:{}` is not one of the allowed SSH hosts, and nobody is asked about this call",
+            endpoint.host, endpoint.port
+        )))
     }
 
     fn enforce_endpoint_capabilities(
@@ -394,6 +492,7 @@ impl SshTool {
         auth: &AuthMethod,
         granted: &[CapabilitySpec],
     ) -> Result<(), SshError> {
+        self.check_host_allowed(endpoint)?;
         if self.config.enforce_network_capabilities {
             verify_network_connect_capability(&endpoint.host, endpoint.port, granted)?;
         }
@@ -405,11 +504,7 @@ impl SshTool {
         Ok(())
     }
 
-    async fn handle_connect(
-        &self,
-        input: &SshToolInput,
-        invocation: &ToolInvocation,
-    ) -> Result<ToolOutput, SshError> {
+    fn resolve_connect(&self, input: &SshToolInput) -> Result<CallTarget, SshError> {
         // Trap and reject any raw secret inputs immediately without echoing values!
         if input.password.is_some() {
             return Err(SshError::RawSecretRejected(
@@ -490,6 +585,105 @@ impl SshTool {
             None => validate_session_name(&endpoint.format_address())?,
         };
 
+        let auth = if let Some(kh) = &input.key_handle {
+            AuthMethod::KeyHandle(validate_opaque_secret_handle(kh, "key_handle")?)
+        } else if let Some(ph) = &input.password_handle {
+            AuthMethod::PasswordHandle(validate_opaque_secret_handle(ph, "password_handle")?)
+        } else if let Some(cfg_kh) = cfg_resolved.identity_key_handle {
+            AuthMethod::KeyHandle(cfg_kh)
+        } else {
+            AuthMethod::Agent
+        };
+
+        let mut forwards = collect_requested_forwards(input)?;
+        for cf in cfg_resolved.forwards {
+            if !forwards.contains(&cf) {
+                forwards.push(cf);
+            }
+        }
+        Ok(CallTarget {
+            endpoint,
+            session_name,
+            auth,
+            forwards,
+        })
+    }
+
+    /// Name of the session an `exec` call uses, and its remote directory.
+    fn resolve_exec_session(
+        &self,
+        input: &SshToolInput,
+    ) -> Result<(String, Option<String>), SshError> {
+        if let Some(uri_str) = &input.uri {
+            validate_no_control_chars(uri_str, "uri")?;
+            let open_map = self.open_session_endpoints();
+            let resolved = resolve_ssh_uri(uri_str, &open_map, self.config.ssh_config.as_deref())?;
+            let cwd = (resolved.remote_path != "/").then_some(resolved.remote_path);
+            return Ok((resolved.session_name, cwd));
+        }
+        let raw_target = input
+            .name
+            .as_deref()
+            .or(input.host.as_deref())
+            .ok_or_else(|| {
+                SshError::InvalidArgument(
+                    "exec requires `name` (or `uri`) identifying an open SSH session".to_owned(),
+                )
+            })?;
+        Ok((validate_session_name(raw_target)?, None))
+    }
+
+    fn open_session(&self, name: &str) -> Result<(SshEndpoint, AuthMethod), SshError> {
+        self.lock_sessions()
+            .get(name)
+            .map(|record| (record.endpoint.clone(), record.auth.clone()))
+            .ok_or_else(|| {
+                SshError::NotFound(format!(
+                    "unknown SSH session `{name}`; open it with op=\"connect\" first"
+                ))
+            })
+    }
+
+    /// `None` for operations that contact no host.
+    fn call_target(&self, input: &SshToolInput) -> Result<Option<CallTarget>, SshError> {
+        let session_name = match input.op {
+            SshOp::List | SshOp::Disconnect | SshOp::Unforward => return Ok(None),
+            SshOp::Connect => return self.resolve_connect(input).map(Some),
+            SshOp::Exec => self.resolve_exec_session(input)?.0,
+            SshOp::Forward => validate_session_name(
+                input
+                    .name
+                    .as_deref()
+                    .or(input.host.as_deref())
+                    .unwrap_or_default(),
+            )?,
+        };
+        let (endpoint, auth) = self.open_session(&session_name)?;
+        let forwards = if input.op == SshOp::Forward {
+            collect_requested_forwards(input)?
+        } else {
+            Vec::new()
+        };
+        Ok(Some(CallTarget {
+            endpoint,
+            session_name,
+            auth,
+            forwards,
+        }))
+    }
+
+    async fn handle_connect(
+        &self,
+        input: &SshToolInput,
+        invocation: &ToolInvocation,
+    ) -> Result<ToolOutput, SshError> {
+        let CallTarget {
+            endpoint,
+            session_name,
+            auth,
+            forwards: initial_forwards,
+        } = self.resolve_connect(input)?;
+
         // Refuse silently rebinding an active session name to a different remote endpoint!
         {
             let guard = self.lock_sessions();
@@ -503,26 +697,10 @@ impl SshTool {
             }
         }
 
-        let auth = if let Some(kh) = &input.key_handle {
-            AuthMethod::KeyHandle(validate_opaque_secret_handle(kh, "key_handle")?)
-        } else if let Some(ph) = &input.password_handle {
-            AuthMethod::PasswordHandle(validate_opaque_secret_handle(ph, "password_handle")?)
-        } else if let Some(cfg_kh) = cfg_resolved.identity_key_handle {
-            AuthMethod::KeyHandle(cfg_kh)
-        } else {
-            AuthMethod::Agent
-        };
-
         // 1. Validate NetworkConnect (+ optional SecretUse) capabilities against resolved (host, port).
         self.enforce_endpoint_capabilities(&endpoint, &auth, &invocation.granted_capabilities)?;
 
-        // 2. Parse and validate all requested + config port forwards BEFORE network connect.
-        let mut initial_forwards = collect_requested_forwards(input)?;
-        for cf in cfg_resolved.forwards {
-            if !initial_forwards.contains(&cf) {
-                initial_forwards.push(cf);
-            }
-        }
+        // 2. Validate all requested + config port forwards BEFORE network connect.
         for fwd in &initial_forwards {
             enforce_port_forward_policy(
                 fwd,
@@ -702,15 +880,7 @@ impl SshTool {
             ));
         }
 
-        let (endpoint, auth) = {
-            let guard = self.lock_sessions();
-            let rec = guard.get(&target_name).ok_or_else(|| {
-                SshError::NotFound(format!(
-                    "unknown SSH session `{target_name}`; open a session with op=\"connect\" first"
-                ))
-            })?;
-            (rec.endpoint.clone(), rec.auth.clone())
-        };
+        let (endpoint, auth) = self.open_session(&target_name)?;
 
         self.enforce_endpoint_capabilities(&endpoint, &auth, &invocation.granted_capabilities)?;
         for fwd in &requested {
@@ -861,35 +1031,8 @@ impl SshTool {
             }
         }
 
-        let (target_name, remote_cwd) = if let Some(uri_str) = &input.uri {
-            validate_no_control_chars(uri_str, "uri")?;
-            let open_map = self.open_session_endpoints();
-            let resolved = resolve_ssh_uri(uri_str, &open_map, self.config.ssh_config.as_deref())?;
-            let cwd = (resolved.remote_path != "/").then_some(resolved.remote_path);
-            (resolved.session_name, cwd)
-        } else {
-            let raw_target = input
-                .name
-                .as_deref()
-                .or(input.host.as_deref())
-                .ok_or_else(|| {
-                    SshError::InvalidArgument(
-                        "exec requires `name` (or `uri`) identifying an open SSH session"
-                            .to_owned(),
-                    )
-                })?;
-            (validate_session_name(raw_target)?, None)
-        };
-
-        let (endpoint, auth) = {
-            let guard = self.lock_sessions();
-            let rec = guard.get(&target_name).ok_or_else(|| {
-                SshError::NotFound(format!(
-                    "unknown SSH session `{target_name}`; open it with op=\"connect\" first"
-                ))
-            })?;
-            (rec.endpoint.clone(), rec.auth.clone())
-        };
+        let (target_name, remote_cwd) = self.resolve_exec_session(input)?;
+        let (endpoint, auth) = self.open_session(&target_name)?;
 
         // 1. Re-validate NetworkConnect (+ optional SecretUse) capability before execution.
         self.enforce_endpoint_capabilities(&endpoint, &auth, &invocation.granted_capabilities)?;
@@ -946,21 +1089,32 @@ impl SshTool {
             )
             .await?;
 
-        let mut rendered = outcome.stdout.clone();
-        if !outcome.stderr.is_empty() {
+        // Each stream on its own, so that an unfinished escape sequence cannot hide what follows.
+        let stdout = sanitize_terminal_text(&outcome.stdout);
+        let stderr = sanitize_terminal_text(&outcome.stderr);
+        let mut rendered = stdout.clone();
+        if !stderr.is_empty() {
             if !rendered.is_empty() && !rendered.ends_with('\n') {
                 rendered.push('\n');
             }
             rendered.push_str("[stderr]\n");
-            rendered.push_str(&outcome.stderr);
+            rendered.push_str(&stderr);
         }
+        // Ending the client says nothing about the command on the other machine.
         if outcome.timed_out {
-            if !rendered.is_empty() && !rendered.ends_with('\n') {
-                rendered.push('\n');
-            }
-            rendered.push_str("[SSH command timed out after ");
-            rendered.push_str(&timeout_ms.to_string());
-            rendered.push_str("ms and was terminated]");
+            return Err(SshError::TimedOut(format!(
+                "no result within {timeout_ms}ms. The command may still run on `{}`. Output so far:\n{}",
+                endpoint.format_address(),
+                output_tail(&rendered)
+            )));
+        }
+        // `ssh` exits with 255 for its own errors. Without a code a signal killed it.
+        if matches!(outcome.exit_code, None | Some(255)) {
+            return Err(SshError::ConnectionLost(format!(
+                "`ssh` ended without the exit code of the command, which may have run on `{}`:\n{}",
+                endpoint.format_address(),
+                output_tail(&rendered)
+            )));
         }
         if outcome.truncated {
             if !rendered.is_empty() && !rendered.ends_with('\n') {
@@ -970,7 +1124,7 @@ impl SshTool {
             rendered.push_str(&max_output_bytes.to_string());
             rendered.push_str(" bytes]");
         }
-        let is_error = outcome.timed_out || outcome.exit_code != Some(0);
+        let is_error = outcome.exit_code != Some(0);
         if rendered.is_empty() && is_error {
             rendered = format!("SSH command exited with code {:?}", outcome.exit_code);
         }
@@ -983,8 +1137,8 @@ impl SshTool {
                 "address": endpoint.format_address(),
                 "host_key_fingerprint": verified_fp,
                 "exit_code": outcome.exit_code,
-                "stdout": outcome.stdout,
-                "stderr": outcome.stderr,
+                "stdout": stdout,
+                "stderr": stderr,
                 "timed_out": outcome.timed_out,
                 "truncated": outcome.truncated,
             }),
@@ -994,15 +1148,37 @@ impl SshTool {
     }
 }
 
+/// The end of the output, short enough for an error message.
+fn output_tail(output: &str) -> &str {
+    const MAX_TAIL_BYTES: usize = 4096;
+    let start = output.ceil_char_boundary(output.len().saturating_sub(MAX_TAIL_BYTES));
+    output.get(start..).unwrap_or_default()
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "the handle is a constant, valid identifier"
+)]
+fn openssh_client_capability() -> CapabilitySpec {
+    CapabilitySpec::ProcessSpawn {
+        allowed_program_handles: vec![
+            ResourceHandleId::new(OPENSSH_CLIENT_HANDLE).expect("static handle valid"),
+        ],
+        allow_network: true,
+    }
+}
+
+const fn tcp_connect_capability(origin: String) -> CapabilitySpec {
+    CapabilitySpec::NetworkConnect {
+        origin,
+        protocol: NetworkProtocol::Tcp,
+        redirect_policy: RedirectPolicy::DenyAll,
+    }
+}
+
 #[async_trait]
 impl Tool for SshTool {
     fn descriptor(&self) -> ToolDescriptor {
-        #[expect(
-            clippy::expect_used,
-            reason = "the handle is a constant, valid identifier"
-        )]
-        let ssh_handle = ResourceHandleId::new(OPENSSH_CLIENT_HANDLE).expect("static handle valid");
-
         ToolDescriptor {
             tool_id: SSH_TOOL_ID.to_owned(),
             description: "Manage hardened SSH sessions (`connect`, `disconnect`, `list`), port forwards (`forward`, `unforward` for -L/-R/-D), `ssh://` remote locations, and remote command execution (`exec`) with mandatory known_hosts SHA-256 host-key pinning and opaque SecretHandleId credentials."
@@ -1088,17 +1264,56 @@ impl Tool for SshTool {
             speculation_class: SpeculationClass::None,
             mount_mode: MountMode::LazyXdev,
             required_capabilities: vec![
-                CapabilitySpec::ProcessSpawn {
-                    allowed_program_handles: vec![ssh_handle],
-                    allow_network: true,
-                },
-                CapabilitySpec::NetworkConnect {
-                    origin: "tcp://ssh-target:22".to_owned(),
-                    protocol: NetworkProtocol::Tcp,
-                    redirect_policy: RedirectPolicy::DenyAll,
-                },
+                openssh_client_capability(),
+                tcp_connect_capability("tcp://ssh-target:22".to_owned()),
             ],
         }
+    }
+
+    /// The host that the call names or whose session it uses.
+    fn invocation_capabilities(
+        &self,
+        arguments: &serde_json::Value,
+    ) -> Result<Vec<CapabilitySpec>, SdkError> {
+        let Some(target) = self.call_target(&parse_input(arguments)?)? else {
+            return Ok(Vec::new());
+        };
+        self.check_host_allowed(&target.endpoint)?;
+        let origin = target.endpoint.network_origin();
+        let mut capabilities = vec![openssh_client_capability()];
+        if let Some(handle) = target.auth.secret_handle() {
+            capabilities.push(CapabilitySpec::SecretUse {
+                secret_handle: handle.clone(),
+                destination_origin: origin.clone(),
+                operation: "ssh-login".to_owned(),
+            });
+        }
+        capabilities.push(tcp_connect_capability(origin));
+        for forward in &target.forwards {
+            if let Some((host, port)) = forward.remote_target() {
+                capabilities.push(tcp_connect_capability(format!("tcp://{host}:{port}")));
+            }
+        }
+        Ok(capabilities)
+    }
+
+    fn invocation_footprint(&self, arguments: &serde_json::Value) -> Option<ConflictFootprint> {
+        let input = parse_input(arguments).ok()?;
+        let mut exclusive_lock_keys = Vec::new();
+        if let Ok(Some(target)) = self.call_target(&input) {
+            exclusive_lock_keys.push(format!(
+                "ssh:{}",
+                target.endpoint.network_origin().to_ascii_lowercase()
+            ));
+            exclusive_lock_keys.push(format!("ssh-session:{}", target.session_name));
+        } else {
+            let name = input.name.or(input.host)?;
+            exclusive_lock_keys.push(format!("ssh-session:{name}"));
+        }
+        Some(ConflictFootprint {
+            exclusive_lock_keys,
+            ..ConflictFootprint::default()
+        })
     }
 
     async fn execute(
@@ -1112,10 +1327,7 @@ impl Tool for SshTool {
             ));
         }
 
-        let input: SshToolInput = serde_json::from_value(invocation.arguments_json.clone())
-            .map_err(|error| {
-                SdkError::InvalidArgument(format!("invalid ssh tool arguments: {error}"))
-            })?;
+        let input = parse_input(&invocation.arguments_json)?;
 
         ctx.progress
             .emit(format!("ssh op={}", input.op.as_str()), None, None)
