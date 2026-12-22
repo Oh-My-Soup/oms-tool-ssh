@@ -126,12 +126,15 @@ fn manifest_descriptor_and_openssh_command_builder_hardening() {
     let dashdash_pos = built
         .args
         .iter()
-        .position(|a| a == "--")
+        .position(|arg| arg == "--")
         .expect("guaranteed `--` end-of-options marker must be present");
     assert_eq!(built.args[dashdash_pos + 1], "prod.example.com");
     assert_eq!(built.args[dashdash_pos + 2], "uname -a");
     assert!(
-        !built.clean_env.iter().any(|(k, _)| k == "SSH_AUTH_SOCK"),
+        !built
+            .clean_env
+            .iter()
+            .any(|(name, _)| name == "SSH_AUTH_SOCK"),
         "SSH_AUTH_SOCK must not be exposed when KeyHandle auth is active"
     );
 
@@ -366,10 +369,9 @@ async fn connect_describe_linux_and_windows_compat_port_forwards_ssh_uri_exec_an
         .await
         .expect("unforward all must succeed");
     assert_eq!(unforward_rest.details_json["removed"], 2);
-    assert!(
-        mock_transport
-            .active_forwards("prod.example.com", 22)
-            .is_empty()
+    assert_eq!(
+        mock_transport.active_forwards("prod.example.com", 22),
+        [] as [oms_tool_ssh::SshPortForward; 0]
     );
 
     // 6. Disconnect `prod-box` and verify subsequent exec returns NotFound
@@ -1016,7 +1018,7 @@ fn h8_openssh_builder_emits_dev_null_config_hardening_and_revalidates_known_host
     let f_pos = built
         .args
         .iter()
-        .position(|a| a == "-F")
+        .position(|arg| arg == "-F")
         .expect("-F must be emitted");
     assert_eq!(
         built.args.get(f_pos + 1).map(String::as_str),
@@ -1128,7 +1130,7 @@ Host after-match
     assert!(staging.hostname.is_none());
     assert!(staging.user.is_none());
     assert!(staging.port.is_none());
-    assert!(staging.forwards.is_empty());
+    assert_eq!(staging.forwards, [] as [oms_tool_ssh::SshPortForward; 0]);
 
     // Subsequent Host block after Match still parses normally!
     let after = cfg.resolve("after-match");

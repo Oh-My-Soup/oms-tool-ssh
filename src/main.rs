@@ -2,6 +2,10 @@
 //! (RFC-0001 v5 §4.2, §4.4 Slot 3, Phase 3).
 
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::print_stderr,
+    reason = "startup and exit diagnostics go to stderr; stdout carries only RPC frames"
+)]
 
 use std::{env, path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
 
@@ -68,9 +72,8 @@ where
 
     let workspace_dir = match workspace_dir {
         Some(dir) => dir,
-        None => {
-            env::current_dir().map_err(|e| format!("failed to determine current directory: {e}"))?
-        }
+        None => env::current_dir()
+            .map_err(|error| format!("failed to determine current directory: {error}"))?,
     };
 
     Ok(CliOptions {
@@ -85,7 +88,7 @@ where
 fn parse_epoch(raw: &str) -> Result<ConnectionEpoch, String> {
     let val: u64 = raw
         .parse()
-        .map_err(|e| format!("invalid --connection-epoch `{raw}`: {e}"))?;
+        .map_err(|error| format!("invalid --connection-epoch `{raw}`: {error}"))?;
     if val == 0 {
         return Err("--connection-epoch must be >= 1".to_owned());
     }
@@ -94,7 +97,7 @@ fn parse_epoch(raw: &str) -> Result<ConnectionEpoch, String> {
 
 fn main() -> ExitCode {
     let opts = match parse_cli_args(env::args()) {
-        Ok(o) => o,
+        Ok(options) => options,
         Err(msg) => {
             eprintln!("oms-tool-ssh: {msg}");
             return ExitCode::from(2);
@@ -108,7 +111,7 @@ fn main() -> ExitCode {
 
     let known_hosts = if let Some(path) = &opts.known_hosts_path {
         let raw = match std::fs::read_to_string(path) {
-            Ok(s) => s,
+            Ok(text) => text,
             Err(err) => {
                 eprintln!(
                     "oms-tool-ssh: failed reading --known-hosts `{}`: {err}",
@@ -146,7 +149,7 @@ fn main() -> ExitCode {
 
     if let Some(cfg_path) = &opts.ssh_config_path {
         let raw = match std::fs::read_to_string(cfg_path) {
-            Ok(s) => s,
+            Ok(text) => text,
             Err(err) => {
                 eprintln!(
                     "oms-tool-ssh: failed reading --ssh-config `{}`: {err}",

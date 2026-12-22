@@ -68,7 +68,7 @@ pub struct SshConfigFile {
 }
 
 impl fmt::Debug for SshConfigFile {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SshConfigFile")
             .field("block_count", &self.blocks.len())
             .finish()
@@ -139,7 +139,9 @@ impl SshConfigFile {
 
             if key == "match" {
                 let tokens = tokenize_whitespace_or_quotes(&val)?;
-                let has_exec = tokens.iter().any(|t| t.eq_ignore_ascii_case("exec"));
+                let has_exec = tokens
+                    .iter()
+                    .any(|token| token.eq_ignore_ascii_case("exec"));
                 if trust == ConfigTrustLevel::UntrustedProject || has_exec {
                     return Err(SshError::DangerousConfigDirective(format!(
                         "`Match` directive on line {line_no} is rejected by SSH security policy"
@@ -273,13 +275,14 @@ impl SshConfigFile {
                     }
                 }
                 if out.user.is_none() {
-                    out.user = block.user.clone();
+                    out.user.clone_from(&block.user);
                 }
                 if out.port.is_none() {
                     out.port = block.port;
                 }
                 if out.identity_key_handle.is_none() {
-                    out.identity_key_handle = block.identity_key_handle.clone();
+                    out.identity_key_handle
+                        .clone_from(&block.identity_key_handle);
                 }
                 for fwd in &block.forwards {
                     if !out.forwards.contains(fwd) {
@@ -296,10 +299,12 @@ impl SshConfigFile {
         let mut aliases = Vec::new();
         for block in &self.blocks {
             for pat in &block.patterns {
-                if !pat.starts_with('!') && !pat.contains('*') && !pat.contains('?') {
-                    if !aliases.contains(pat) {
-                        aliases.push(pat.clone());
-                    }
+                if !pat.starts_with('!')
+                    && !pat.contains('*')
+                    && !pat.contains('?')
+                    && !aliases.contains(pat)
+                {
+                    aliases.push(pat.clone());
                 }
             }
         }
@@ -323,9 +328,13 @@ pub fn derive_opaque_identity_handle(identity_file_spec: &str) -> Result<SecretH
         ));
     }
     let digest = Sha256::digest(trimmed.as_bytes());
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "a SHA-256 digest is always 32 bytes"
+    )]
     let short_hex = hex::encode(&digest[..8]);
     SecretHandleId::new(format!("ssh-key-{short_hex}"))
-        .map_err(|e| SshError::InvalidArgument(e.to_string()))
+        .map_err(|error| SshError::InvalidArgument(error.to_string()))
 }
 
 fn parse_config_forward(
@@ -343,12 +352,15 @@ fn parse_config_forward(
             parse_port_forward_str(&combined, fwd_type)
         }
         _ => Err(SshError::InvalidArgument(format!(
-            "invalid `{:?}` forward syntax on line {line_no}",
-            fwd_type
+            "invalid `{fwd_type:?}` forward syntax on line {line_no}"
         ))),
     }
 }
 
+#[expect(
+    clippy::string_slice,
+    reason = "`idx` comes from `char_indices` of the same string, so it is a character boundary"
+)]
 fn strip_config_comment(line: &str) -> &str {
     let mut in_quotes = false;
     for (idx, ch) in line.char_indices() {
@@ -362,16 +374,9 @@ fn strip_config_comment(line: &str) -> &str {
 }
 
 fn split_directive(trimmed: &str) -> Option<(&str, &str)> {
-    let mut split_at = None;
-    for (idx, ch) in trimmed.char_indices() {
-        if ch.is_whitespace() || ch == '=' {
-            split_at = Some(idx);
-            break;
-        }
-    }
-    let idx = split_at?;
-    let key = &trimmed[..idx];
-    let mut rest = trimmed[idx..].trim_start();
+    let idx = trimmed.find(|ch: char| ch.is_whitespace() || ch == '=')?;
+    let (key, after_key) = trimmed.split_at_checked(idx)?;
+    let mut rest = after_key.trim_start();
     if let Some(after_eq) = rest.strip_prefix('=') {
         rest = after_eq.trim_start();
     }
@@ -382,16 +387,18 @@ fn split_directive(trimmed: &str) -> Option<(&str, &str)> {
 }
 
 fn unquote_config_value(val: &str) -> Result<String, SshError> {
-    let quote_count = val.bytes().filter(|&b| b == b'"').count();
+    let quote_count = val.bytes().filter(|&byte| byte == b'"').count();
     if quote_count % 2 != 0 {
         return Err(SshError::InvalidArgument(
             "unclosed double quote in ssh_config value".to_owned(),
         ));
     }
-    if quote_count == 2 && val.starts_with('"') && val.ends_with('"') {
-        return Ok(val[1..val.len() - 1].to_owned());
-    }
-    Ok(val.to_owned())
+    let unquoted = val
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .filter(|_| quote_count == 2)
+        .unwrap_or(val);
+    Ok(unquoted.to_owned())
 }
 
 fn tokenize_whitespace_or_quotes(input: &str) -> Result<Vec<String>, SshError> {
@@ -438,33 +445,34 @@ fn host_patterns_match(patterns: &[String], candidate: &str) -> bool {
 }
 
 fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().map(|c| c.to_ascii_lowercase()).collect();
-    let t: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let pattern_chars: Vec<char> = pattern.chars().map(|ch| ch.to_ascii_lowercase()).collect();
+    let text_chars: Vec<char> = text.chars().map(|ch| ch.to_ascii_lowercase()).collect();
 
-    let mut pi = 0usize;
-    let mut ti = 0usize;
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti = 0usize;
+    let mut pattern_idx = 0usize;
+    let mut text_idx = 0usize;
+    let mut last_star: Option<usize> = None;
+    let mut retry_from = 0usize;
 
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_pi = Some(pi);
-            pi += 1;
-            star_ti = ti;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
+    while let Some(actual) = text_chars.get(text_idx) {
+        let expected = pattern_chars.get(pattern_idx);
+        if expected == Some(&'?') || expected == Some(actual) {
+            pattern_idx += 1;
+            text_idx += 1;
+        } else if expected == Some(&'*') {
+            last_star = Some(pattern_idx);
+            pattern_idx += 1;
+            retry_from = text_idx;
+        } else if let Some(star_idx) = last_star {
+            pattern_idx = star_idx + 1;
+            retry_from += 1;
+            text_idx = retry_from;
         } else {
             return false;
         }
     }
 
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
+    while pattern_chars.get(pattern_idx) == Some(&'*') {
+        pattern_idx += 1;
     }
-    pi == p.len()
+    pattern_idx == pattern_chars.len()
 }

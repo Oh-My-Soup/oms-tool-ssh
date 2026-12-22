@@ -6,7 +6,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
@@ -132,11 +132,11 @@ impl OpenSshCommandBuilder {
         // Re-validate host and username at the argv boundary (defense-in-depth!).
         let validated_host = validate_ssh_host(&endpoint.host)?;
         let validated_user = match &endpoint.username {
-            Some(u) => Some(validate_ssh_user(u)?),
+            Some(user) => Some(validate_ssh_user(user)?),
             None => None,
         };
         if let Some(cmd) = remote_command {
-            if cmd.bytes().any(|b| b == 0) {
+            if cmd.bytes().any(|byte| byte == 0) {
                 return Err(SshError::OptionInjectionBlocked(
                     "remote SSH command must not contain NUL bytes".to_owned(),
                 ));
@@ -150,7 +150,7 @@ impl OpenSshCommandBuilder {
         if kh_str.is_empty()
             || kh_str
                 .chars()
-                .any(|c| c.is_whitespace() || c == '\'' || c == '"')
+                .any(|ch| ch.is_whitespace() || ch == '\'' || ch == '"')
         {
             return Err(SshError::OptionInjectionBlocked(
                 "known_hosts_file must be non-empty and must not contain whitespace or quotes"
@@ -292,18 +292,28 @@ impl ConfinedOpenSshTransport {
         }
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "the lock is only poisoned if an earlier holder panicked"
+    )]
+    fn lock_host_keys(&self) -> MutexGuard<'_, BTreeMap<(String, u16), PresentedHostKey>> {
+        self.known_hosts_keys.lock().expect("mutex not poisoned")
+    }
+
     pub fn register_scanned_host_key(
         &self,
         host: impl Into<String>,
         port: u16,
         key: PresentedHostKey,
     ) {
-        self.known_hosts_keys
-            .lock()
-            .expect("mutex not poisoned")
+        self.lock_host_keys()
             .insert((host.into().to_ascii_lowercase(), port), key);
     }
 
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "a failed kill or a late pipe reader must not replace the command result, and dropping the child kills it again"
+    )]
     async fn spawn_and_capture(
         &self,
         built: &BuiltOpenSshCommand,
@@ -321,42 +331,42 @@ impl ConfinedOpenSshTransport {
                     .stderr(Stdio::piped())
                     .kill_on_drop(true)
                     .env_clear();
-                for (k, v) in &built.clean_env {
-                    cmd.env(k, v);
+                for (name, value) in &built.clean_env {
+                    cmd.env(name, value);
                 }
-                let mut child = cmd
-                    .spawn()
-                    .map_err(|e| SshError::Transport(format!("failed spawning ssh client: {e}")))?;
+                let mut child = cmd.spawn().map_err(|error| {
+                    SshError::Transport(format!("failed spawning ssh client: {error}"))
+                })?;
 
                 let cap = Arc::new(Mutex::new(BoundedBuffers::new(max_output_bytes)));
-                let out_task = child.stdout.take().map(|r| {
-                    let c = Arc::clone(&cap);
-                    tokio::spawn(drain_pipe(r, c, true))
+                let out_task = child.stdout.take().map(|reader| {
+                    let buffers = Arc::clone(&cap);
+                    tokio::spawn(drain_pipe(reader, buffers, true))
                 });
-                let err_task = child.stderr.take().map(|r| {
-                    let c = Arc::clone(&cap);
-                    tokio::spawn(drain_pipe(r, c, false))
+                let err_task = child.stderr.take().map(|reader| {
+                    let buffers = Arc::clone(&cap);
+                    tokio::spawn(drain_pipe(reader, buffers, false))
                 });
 
                 tokio::select! {
                     res = child.wait() => {
-                        let status = res.map_err(|e| SshError::Transport(format!("ssh wait failed: {e}")))?;
-                        if let Some(h) = out_task { let _ = tokio::time::timeout(Duration::from_millis(200), h).await; }
-                        if let Some(h) = err_task { let _ = tokio::time::timeout(Duration::from_millis(200), h).await; }
-                        Ok(cap.lock().unwrap().into_outcome(status.code(), false))
+                        let status = res.map_err(|error| SshError::Transport(format!("ssh wait failed: {error}")))?;
+                        if let Some(task) = out_task { let _ = tokio::time::timeout(Duration::from_millis(200), task).await; }
+                        if let Some(task) = err_task { let _ = tokio::time::timeout(Duration::from_millis(200), task).await; }
+                        Ok(captured_outcome(&cap, status.code(), false))
                     }
-                    _ = tokio::time::sleep(timeout) => {
+                    () = tokio::time::sleep(timeout) => {
                         let _ = child.kill().await;
                         let _ = child.wait().await;
-                        if let Some(h) = out_task { h.abort(); }
-                        if let Some(h) = err_task { h.abort(); }
-                        Ok(cap.lock().unwrap().into_outcome(None, true))
+                        if let Some(task) = out_task { task.abort(); }
+                        if let Some(task) = err_task { task.abort(); }
+                        Ok(captured_outcome(&cap, None, true))
                     }
-                    _ = cancel.cancelled() => {
+                    () = cancel.cancelled() => {
                         let _ = child.kill().await;
                         let _ = child.wait().await;
-                        if let Some(h) = out_task { h.abort(); }
-                        if let Some(h) = err_task { h.abort(); }
+                        if let Some(task) = out_task { task.abort(); }
+                        if let Some(task) = err_task { task.abort(); }
                         Err(SshError::Cancelled("SSH command cancelled".into()))
                     }
                 }
@@ -373,37 +383,37 @@ impl ConfinedOpenSshTransport {
                     built.args.iter().map(String::as_str),
                     StdioConfig::NullStdinPipedOutputs,
                 )
-                .map_err(|e| {
-                    SshError::CapabilityDenied(format!("confined ssh spawn failed: {e}"))
+                .map_err(|error| {
+                    SshError::CapabilityDenied(format!("confined ssh spawn failed: {error}"))
                 })?;
 
                 let cap = Arc::new(Mutex::new(BoundedBuffers::new(max_output_bytes)));
-                let out_task = child.take_stdout().map(|r| {
-                    let c = Arc::clone(&cap);
-                    tokio::spawn(drain_pipe(r, c, true))
+                let out_task = child.take_stdout().map(|reader| {
+                    let buffers = Arc::clone(&cap);
+                    tokio::spawn(drain_pipe(reader, buffers, true))
                 });
-                let err_task = child.take_stderr().map(|r| {
-                    let c = Arc::clone(&cap);
-                    tokio::spawn(drain_pipe(r, c, false))
+                let err_task = child.take_stderr().map(|reader| {
+                    let buffers = Arc::clone(&cap);
+                    tokio::spawn(drain_pipe(reader, buffers, false))
                 });
 
                 tokio::select! {
                     res = child.wait() => {
-                        let status = res.map_err(|e| SshError::Transport(format!("confined ssh wait failed: {e}")))?;
-                        if let Some(h) = out_task { let _ = tokio::time::timeout(Duration::from_millis(200), h).await; }
-                        if let Some(h) = err_task { let _ = tokio::time::timeout(Duration::from_millis(200), h).await; }
-                        Ok(cap.lock().unwrap().into_outcome(status.code(), false))
+                        let status = res.map_err(|error| SshError::Transport(format!("confined ssh wait failed: {error}")))?;
+                        if let Some(task) = out_task { let _ = tokio::time::timeout(Duration::from_millis(200), task).await; }
+                        if let Some(task) = err_task { let _ = tokio::time::timeout(Duration::from_millis(200), task).await; }
+                        Ok(captured_outcome(&cap, status.code(), false))
                     }
-                    _ = tokio::time::sleep(timeout) => {
+                    () = tokio::time::sleep(timeout) => {
                         let _ = child.kill_tree().await;
-                        if let Some(h) = out_task { h.abort(); }
-                        if let Some(h) = err_task { h.abort(); }
-                        Ok(cap.lock().unwrap().into_outcome(None, true))
+                        if let Some(task) = out_task { task.abort(); }
+                        if let Some(task) = err_task { task.abort(); }
+                        Ok(captured_outcome(&cap, None, true))
                     }
-                    _ = cancel.cancelled() => {
+                    () = cancel.cancelled() => {
                         let _ = child.kill_tree().await;
-                        if let Some(h) = out_task { h.abort(); }
-                        if let Some(h) = err_task { h.abort(); }
+                        if let Some(task) = out_task { task.abort(); }
+                        if let Some(task) = err_task { task.abort(); }
                         Err(SshError::Cancelled("confined SSH command cancelled".into()))
                     }
                 }
@@ -416,9 +426,7 @@ impl ConfinedOpenSshTransport {
 impl SshTransport for ConfinedOpenSshTransport {
     async fn fetch_host_key(&self, endpoint: &SshEndpoint) -> Result<PresentedHostKey, SshError> {
         let key = self
-            .known_hosts_keys
-            .lock()
-            .expect("mutex not poisoned")
+            .lock_host_keys()
             .get(&(endpoint.host.to_ascii_lowercase(), endpoint.port))
             .cloned();
         key.ok_or_else(|| SshError::UnknownHostKey {
@@ -521,21 +529,19 @@ impl BoundedBuffers {
 
     fn push(&mut self, chunk: &[u8], is_stdout: bool) {
         let rem = self.limit.saturating_sub(self.captured);
-        let take = rem.min(chunk.len());
-        if take > 0 {
-            if is_stdout {
-                self.stdout.extend_from_slice(&chunk[..take]);
-            } else {
-                self.stderr.extend_from_slice(&chunk[..take]);
-            }
-            self.captured += take;
+        let kept = chunk.get(..rem).unwrap_or(chunk);
+        if is_stdout {
+            self.stdout.extend_from_slice(kept);
+        } else {
+            self.stderr.extend_from_slice(kept);
         }
-        if take < chunk.len() {
+        self.captured += kept.len();
+        if kept.len() < chunk.len() {
             self.truncated = true;
         }
     }
 
-    fn into_outcome(&self, exit_code: Option<i32>, timed_out: bool) -> SshExecOutcome {
+    fn to_outcome(&self, exit_code: Option<i32>, timed_out: bool) -> SshExecOutcome {
         SshExecOutcome {
             exit_code,
             stdout: String::from_utf8_lossy(&self.stdout).into_owned(),
@@ -546,6 +552,22 @@ impl BoundedBuffers {
     }
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "the lock is only poisoned if a pipe reader panicked"
+)]
+fn captured_outcome(
+    cap: &Mutex<BoundedBuffers>,
+    exit_code: Option<i32>,
+    timed_out: bool,
+) -> SshExecOutcome {
+    cap.lock().unwrap().to_outcome(exit_code, timed_out)
+}
+
+#[expect(
+    clippy::indexing_slicing,
+    reason = "`read` never returns more than the length of the buffer it was given"
+)]
 async fn drain_pipe<R: AsyncRead + Unpin>(
     mut reader: R,
     cap: Arc<Mutex<BoundedBuffers>>,
@@ -604,6 +626,14 @@ impl MockSshTransport {
         Self::default()
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "the lock is only poisoned if an earlier holder panicked"
+    )]
+    fn lock_state(&self) -> MutexGuard<'_, MockSshState> {
+        self.state.lock().expect("mutex not poisoned")
+    }
+
     /// Register a simulated SSH server at `(host, port)` presenting `host_key` and `host_info`.
     pub fn register_host(
         &self,
@@ -613,7 +643,7 @@ impl MockSshTransport {
         host_info: SshHostInfo,
     ) {
         let key = (host.into().to_ascii_lowercase(), port);
-        self.state.lock().expect("mutex not poisoned").hosts.insert(
+        self.lock_state().hosts.insert(
             key,
             MockHostEntry {
                 host_key,
@@ -631,13 +661,7 @@ impl MockSshTransport {
         new_host_key: PresentedHostKey,
     ) {
         let key = (host.into().to_ascii_lowercase(), port);
-        if let Some(entry) = self
-            .state
-            .lock()
-            .expect("mutex not poisoned")
-            .hosts
-            .get_mut(&key)
-        {
+        if let Some(entry) = self.lock_state().hosts.get_mut(&key) {
             entry.host_key = new_host_key;
         }
     }
@@ -651,21 +675,13 @@ impl MockSshTransport {
         outcome: SshExecOutcome,
     ) {
         let key = (host.into().to_ascii_lowercase(), port);
-        if let Some(entry) = self
-            .state
-            .lock()
-            .expect("mutex not poisoned")
-            .hosts
-            .get_mut(&key)
-        {
+        if let Some(entry) = self.lock_state().hosts.get_mut(&key) {
             entry.canned_commands.insert(command.into(), outcome);
         }
     }
 
     pub fn active_forwards(&self, host: &str, port: u16) -> Vec<SshPortForward> {
-        self.state
-            .lock()
-            .expect("mutex not poisoned")
+        self.lock_state()
             .forwards
             .get(&(host.to_ascii_lowercase(), port))
             .cloned()
@@ -673,18 +689,14 @@ impl MockSshTransport {
     }
 
     pub fn executed_commands(&self) -> Vec<RecordedSshExec> {
-        self.state
-            .lock()
-            .expect("mutex not poisoned")
-            .exec_log
-            .clone()
+        self.lock_state().exec_log.clone()
     }
 }
 
 #[async_trait]
 impl SshTransport for MockSshTransport {
     async fn fetch_host_key(&self, endpoint: &SshEndpoint) -> Result<PresentedHostKey, SshError> {
-        let guard = self.state.lock().expect("mutex not poisoned");
+        let guard = self.lock_state();
         let entry = guard
             .hosts
             .get(&(endpoint.host.to_ascii_lowercase(), endpoint.port))
@@ -703,7 +715,7 @@ impl SshTransport for MockSshTransport {
         _auth: &AuthMethod,
         compat: bool,
     ) -> Result<SshHostInfo, SshError> {
-        let mut guard = self.state.lock().expect("mutex not poisoned");
+        let mut guard = self.lock_state();
         let key = (endpoint.host.to_ascii_lowercase(), endpoint.port);
         let entry = guard.hosts.get(&key).ok_or_else(|| {
             SshError::Transport(format!(
@@ -724,7 +736,7 @@ impl SshTransport for MockSshTransport {
         endpoint: &SshEndpoint,
         forward: &SshPortForward,
     ) -> Result<(), SshError> {
-        let mut guard = self.state.lock().expect("mutex not poisoned");
+        let mut guard = self.lock_state();
         let list = guard
             .forwards
             .entry((endpoint.host.to_ascii_lowercase(), endpoint.port))
@@ -740,12 +752,12 @@ impl SshTransport for MockSshTransport {
         endpoint: &SshEndpoint,
         forward: &SshPortForward,
     ) -> Result<(), SshError> {
-        let mut guard = self.state.lock().expect("mutex not poisoned");
+        let mut guard = self.lock_state();
         if let Some(list) = guard
             .forwards
             .get_mut(&(endpoint.host.to_ascii_lowercase(), endpoint.port))
         {
-            list.retain(|f| f != forward);
+            list.retain(|active| active != forward);
         }
         Ok(())
     }
@@ -764,7 +776,7 @@ impl SshTransport for MockSshTransport {
                 "mock SSH exec cancelled before dispatch".into(),
             ));
         }
-        let mut guard = self.state.lock().expect("mutex not poisoned");
+        let mut guard = self.lock_state();
         let key = (endpoint.host.to_ascii_lowercase(), endpoint.port);
         let entry = guard
             .hosts
@@ -805,7 +817,7 @@ impl SshTransport for MockSshTransport {
     }
 
     async fn close_connection(&self, endpoint: &SshEndpoint) -> Result<(), SshError> {
-        let mut guard = self.state.lock().expect("mutex not poisoned");
+        let mut guard = self.lock_state();
         let key = (endpoint.host.to_ascii_lowercase(), endpoint.port);
         guard.connected.remove(&key);
         guard.forwards.remove(&key);

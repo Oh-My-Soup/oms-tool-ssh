@@ -37,20 +37,19 @@ pub struct ResolvedSshLocation {
 }
 
 fn percent_decode(input: &str) -> Result<String, SshError> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
+    let mut remaining = input.as_bytes();
+    let mut out = Vec::with_capacity(remaining.len());
+    while let Some((&byte, tail)) = remaining.split_first() {
+        if byte == b'%' {
+            let [high_digit, low_digit, after_escape @ ..] = tail else {
                 return Err(SshError::InvalidArgument(format!(
                     "truncated percent-escape in SSH URI `{input}`"
                 )));
-            }
-            let hi = hex_val(bytes[i + 1]).ok_or_else(|| {
+            };
+            let hi = hex_val(*high_digit).ok_or_else(|| {
                 SshError::InvalidArgument(format!("invalid percent-escape in `{input}`"))
             })?;
-            let lo = hex_val(bytes[i + 2]).ok_or_else(|| {
+            let lo = hex_val(*low_digit).ok_or_else(|| {
                 SshError::InvalidArgument(format!("invalid percent-escape in `{input}`"))
             })?;
             let decoded_byte = (hi << 4) | lo;
@@ -60,14 +59,16 @@ fn percent_decode(input: &str) -> Result<String, SshError> {
                 ));
             }
             out.push(decoded_byte);
-            i += 3;
+            remaining = after_escape;
         } else {
-            out.push(bytes[i]);
-            i += 1;
+            out.push(byte);
+            remaining = tail;
         }
     }
-    let decoded = String::from_utf8(out).map_err(|e| {
-        SshError::InvalidArgument(format!("SSH URI percent-decoding produced non-UTF-8: {e}"))
+    let decoded = String::from_utf8(out).map_err(|error| {
+        SshError::InvalidArgument(format!(
+            "SSH URI percent-decoding produced non-UTF-8: {error}"
+        ))
     })?;
     // Run full C0/C1/ESC/Unicode-Bidi validation AFTER percent-decoding so `%1b`, `%0a`,
     // `%c2%85`, and `%e2%80%ae` cannot smuggle control characters past pre-decode checks!
@@ -75,11 +76,11 @@ fn percent_decode(input: &str) -> Result<String, SshError> {
     Ok(decoded)
 }
 
-const fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
+const fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
 }
@@ -88,8 +89,11 @@ const fn hex_val(b: u8) -> Option<u8> {
 pub fn parse_ssh_uri(input: &str) -> Result<ParsedSshUri, SshError> {
     validate_no_control_chars(input, "SSH URI")?;
 
-    if input.starts_with("/ssh:") || input.starts_with("/SSH:") {
-        return parse_tramp_ssh(input);
+    if let Some(after_prefix) = input
+        .strip_prefix("/ssh:")
+        .or_else(|| input.strip_prefix("/SSH:"))
+    {
+        return parse_tramp_ssh(after_prefix); // after `/ssh:`
     }
 
     let rest = input
@@ -114,14 +118,14 @@ pub fn parse_ssh_uri(input: &str) -> Result<ParsedSshUri, SshError> {
         ));
     }
 
-    let slash_idx = rest.find('/').ok_or_else(|| {
-        SshError::InvalidArgument(format!(
-            "ssh:// URI `{input}` requires an explicit absolute path starting with `/`"
-        ))
-    })?;
-
-    let authority_encoded = &rest[..slash_idx];
-    let raw_pathname = &rest[slash_idx..];
+    let (authority_encoded, raw_pathname) = rest
+        .find('/')
+        .and_then(|slash_idx| rest.split_at_checked(slash_idx))
+        .ok_or_else(|| {
+            SshError::InvalidArgument(format!(
+                "ssh:// URI `{input}` requires an explicit absolute path starting with `/`"
+            ))
+        })?;
 
     if authority_encoded.is_empty() {
         return Err(SshError::InvalidArgument(
@@ -130,8 +134,7 @@ pub fn parse_ssh_uri(input: &str) -> Result<ParsedSshUri, SshError> {
     }
 
     // Check for forbidden password in userinfo BEFORE percent-decoding so encoded session names stay distinct.
-    if let Some(at_pos) = authority_encoded.rfind('@') {
-        let userinfo = &authority_encoded[..at_pos];
+    if let Some((userinfo, _)) = authority_encoded.rsplit_once('@') {
         if userinfo.is_empty() {
             return Err(SshError::InvalidArgument(
                 "ssh:// URI contains empty username before `@`".to_owned(),
@@ -155,8 +158,8 @@ pub fn parse_ssh_uri(input: &str) -> Result<ParsedSshUri, SshError> {
         let dest = parse_ssh_destination(&decoded_authority)?;
         (dest.username, dest.host, dest.port)
     } else {
-        let h = validate_ssh_host(&decoded_authority)?;
-        (None, h, None)
+        let host = validate_ssh_host(&decoded_authority)?;
+        (None, host, None)
     };
 
     // Home-relative check happens on raw pathname BEFORE percent-decoding (`/ %7E /` stays literal!).
@@ -177,7 +180,11 @@ pub fn parse_ssh_uri(input: &str) -> Result<ParsedSshUri, SshError> {
 
     let remote_path = if home_relative {
         // Strip leading `/~` -> `""` or `"/subpath"` relative to remote `$HOME`.
-        let tail = &decoded_path[2..];
+        let tail = decoded_path.strip_prefix("/~").ok_or_else(|| {
+            SshError::InvalidArgument(format!(
+                "home-relative SSH path `{decoded_path}` must start with `/~`"
+            ))
+        })?;
         if tail.is_empty() {
             "~".to_owned()
         } else {
@@ -197,10 +204,9 @@ pub fn parse_ssh_uri(input: &str) -> Result<ParsedSshUri, SshError> {
     })
 }
 
-fn parse_tramp_ssh(input: &str) -> Result<ParsedSshUri, SshError> {
-    let after_prefix = &input[5..]; // after `/ssh:`
+fn parse_tramp_ssh(after_prefix: &str) -> Result<ParsedSshUri, SshError> {
     let mut in_brackets = false;
-    let mut delim_idx = None;
+    let mut split_parts = None;
     for (idx, ch) in after_prefix.char_indices() {
         match ch {
             '[' => {
@@ -220,13 +226,13 @@ fn parse_tramp_ssh(input: &str) -> Result<ParsedSshUri, SshError> {
                 in_brackets = false;
             }
             ':' if !in_brackets => {
-                delim_idx = Some(idx);
+                split_parts = after_prefix.get(..idx).zip(after_prefix.get(idx + 1..));
                 break;
             }
             _ => {}
         }
     }
-    let idx = delim_idx.ok_or_else(|| {
+    let (authority, remote_raw) = split_parts.ok_or_else(|| {
         SshError::InvalidArgument(
             "malformed TRAMP SSH path; expected `/ssh:[user@]host[#port]:/path`".to_owned(),
         )
@@ -237,8 +243,6 @@ fn parse_tramp_ssh(input: &str) -> Result<ParsedSshUri, SshError> {
         ));
     }
 
-    let authority = &after_prefix[..idx];
-    let remote_raw = &after_prefix[idx + 1..];
     if authority.contains('|') {
         return Err(SshError::InvalidArgument(
             "TRAMP multi-hop (`|`) paths are unsupported".to_owned(),
@@ -246,19 +250,19 @@ fn parse_tramp_ssh(input: &str) -> Result<ParsedSshUri, SshError> {
     }
 
     let (username, host_and_port) = match authority.split_once('@') {
-        Some((u, rest)) => {
-            if u.contains(':') || rest.contains('@') {
+        Some((user, rest)) => {
+            if user.contains(':') || rest.contains('@') {
                 return Err(SshError::RawSecretRejected(
                     "passwords or multiple `@` markers are forbidden in TRAMP SSH paths".to_owned(),
                 ));
             }
-            (Some(validate_ssh_user(u)?), rest)
+            (Some(validate_ssh_user(user)?), rest)
         }
         None => (None, authority),
     };
 
     let (host_str, port) = match host_and_port.split_once('#') {
-        Some((h, p)) => (h, Some(parse_port_str(p, "TRAMP")?)),
+        Some((host_part, port_part)) => (host_part, Some(parse_port_str(port_part, "TRAMP")?)),
         None => (host_and_port, None),
     };
     let host = validate_ssh_host(host_str)?;
@@ -273,10 +277,9 @@ fn parse_tramp_ssh(input: &str) -> Result<ParsedSshUri, SshError> {
         "{}{}{}",
         username
             .as_deref()
-            .map(|u| format!("{u}@"))
-            .unwrap_or_default(),
+            .map_or_default(|user| format!("{user}@")),
         host,
-        port.map(|p| format!(":{p}")).unwrap_or_default()
+        port.map_or_default(|number| format!(":{number}"))
     );
 
     Ok(ParsedSshUri {
@@ -331,9 +334,7 @@ pub fn resolve_ssh_uri(
     }
 
     // 2. Fall back to ~/.ssh/config resolution or literal host endpoint.
-    let cfg_resolved = ssh_config
-        .map(|cfg| cfg.resolve(&parsed.host_or_session))
-        .unwrap_or_default();
+    let cfg_resolved = ssh_config.map_or_default(|cfg| cfg.resolve(&parsed.host_or_session));
     let host = cfg_resolved
         .hostname
         .unwrap_or_else(|| parsed.host_or_session.clone());

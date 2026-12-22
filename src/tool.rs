@@ -7,7 +7,7 @@ use std::{
     collections::BTreeMap,
     fmt,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
@@ -64,6 +64,10 @@ pub struct SshToolConfig {
     pub default_max_output_bytes: usize,
 }
 
+#[expect(
+    clippy::missing_fields_in_debug,
+    reason = "the transport has no `Debug`, the host key store and ssh config are shown only as presence flags, and the default exec limits are left out"
+)]
 impl fmt::Debug for SshToolConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SshToolConfig")
@@ -252,9 +256,9 @@ fn collect_requested_forwards(input: &SshToolInput) -> Result<Vec<SshPortForward
 
     if let Some(fwd_spec) = &input.forward {
         match fwd_spec {
-            ForwardInputSpec::Single(s) => {
-                if !s.trim().is_empty() {
-                    out.push(parse_port_forward_str(s, default_type)?);
+            ForwardInputSpec::Single(spec) => {
+                if !spec.trim().is_empty() {
+                    out.push(parse_port_forward_str(spec, default_type)?);
                 }
             }
             ForwardInputSpec::Multiple(list) => {
@@ -294,7 +298,10 @@ pub struct SshTool {
 
 impl fmt::Debug for SshTool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let count = self.sessions.lock().map(|g| g.len()).unwrap_or_default();
+        let count = self
+            .sessions
+            .lock()
+            .map_or_default(|sessions| sessions.len());
         f.debug_struct("SshTool")
             .field("config", &self.config)
             .field("active_session_count", &count)
@@ -314,13 +321,19 @@ impl SshTool {
         &self.config
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "the lock is only poisoned if an earlier holder panicked"
+    )]
+    fn lock_sessions(&self) -> MutexGuard<'_, BTreeMap<String, ActiveSessionRecord>> {
+        self.sessions.lock().expect("sessions mutex not poisoned")
+    }
+
     /// Snapshot currently open session endpoints for `ssh://` URI resolution.
     pub fn open_session_endpoints(&self) -> BTreeMap<String, SshEndpoint> {
-        self.sessions
-            .lock()
-            .expect("sessions mutex not poisoned")
+        self.lock_sessions()
             .iter()
-            .map(|(k, v)| (k.clone(), v.endpoint.clone()))
+            .map(|(name, record)| (name.clone(), record.endpoint.clone()))
             .collect()
     }
 
@@ -380,7 +393,7 @@ impl SshTool {
         let dest = parse_ssh_destination(raw_host)?;
 
         let explicit_user = match &input.user {
-            Some(u) => Some(validate_ssh_user(u)?),
+            Some(user) => Some(validate_ssh_user(user)?),
             None => None,
         };
         if let (Some(u_param), Some(u_dest)) = (&explicit_user, &dest.username) {
@@ -408,8 +421,7 @@ impl SshTool {
             .config
             .ssh_config
             .as_ref()
-            .map(|cfg| cfg.resolve(&dest.host))
-            .unwrap_or_default();
+            .map_or_default(|cfg| cfg.resolve(&dest.host));
 
         let resolved_hostname = match cfg_resolved.hostname {
             Some(hn) => validate_ssh_host(&hn)?,
@@ -438,7 +450,7 @@ impl SshTool {
 
         // Refuse silently rebinding an active session name to a different remote endpoint!
         {
-            let guard = self.sessions.lock().expect("sessions mutex not poisoned");
+            let guard = self.lock_sessions();
             if let Some(existing) = guard.get(&session_name) {
                 if existing.endpoint.format_address() != endpoint.format_address() {
                     return Err(SshError::InvalidArgument(format!(
@@ -504,10 +516,7 @@ impl SshTool {
         };
         let public_info = record.to_public_info();
 
-        self.sessions
-            .lock()
-            .expect("sessions mutex not poisoned")
-            .insert(session_name.clone(), record);
+        self.lock_sessions().insert(session_name.clone(), record);
 
         let text = format!(
             "Connected: {}\nRun commands with op=\"exec\" name=\"{}\"; reference remote paths with ssh://{}/<absolute-path>.",
@@ -533,11 +542,7 @@ impl SshTool {
         })?;
         let name = validate_session_name(raw_name)?;
 
-        let removed = self
-            .sessions
-            .lock()
-            .expect("sessions mutex not poisoned")
-            .remove(&name);
+        let removed = self.lock_sessions().remove(&name);
 
         let Some(record) = removed else {
             return Err(SshError::NotFound(format!(
@@ -546,6 +551,10 @@ impl SshTool {
         };
 
         for fwd in &record.forwards {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "a tunnel that fails to stop must not prevent `close_connection`, which tears down all tunnels"
+            )]
             let _ = self
                 .config
                 .transport
@@ -569,9 +578,9 @@ impl SshTool {
         })
     }
 
-    fn handle_list(&self) -> Result<ToolOutput, SshError> {
+    fn handle_list(&self) -> ToolOutput {
         let mut sessions: Vec<SshSessionInfo> = {
-            let guard = self.sessions.lock().expect("sessions mutex not poisoned");
+            let guard = self.lock_sessions();
             guard
                 .values()
                 .map(ActiveSessionRecord::to_public_info)
@@ -580,7 +589,7 @@ impl SshTool {
 
         if let Some(cfg) = &self.config.ssh_config {
             for alias in cfg.concrete_aliases() {
-                if sessions.iter().any(|s| s.name == alias) {
+                if sessions.iter().any(|session| session.name == alias) {
                     continue;
                 }
                 let resolved = cfg.resolve(&alias);
@@ -617,7 +626,7 @@ impl SshTool {
                 .join("\n")
         };
 
-        Ok(ToolOutput {
+        ToolOutput {
             content_blocks: vec![ContentBlock::Text { text }],
             details_json: serde_json::json!({
                 "op": "list",
@@ -625,7 +634,7 @@ impl SshTool {
             }),
             is_error: false,
             artifacts: Vec::new(),
-        })
+        }
     }
 
     async fn handle_forward(
@@ -652,7 +661,7 @@ impl SshTool {
         }
 
         let (endpoint, auth) = {
-            let guard = self.sessions.lock().expect("sessions mutex not poisoned");
+            let guard = self.lock_sessions();
             let rec = guard.get(&target_name).ok_or_else(|| {
                 SshError::NotFound(format!(
                     "unknown SSH session `{target_name}`; open a session with op=\"connect\" first"
@@ -679,7 +688,7 @@ impl SshTool {
         }
 
         let public_info = {
-            let mut guard = self.sessions.lock().expect("sessions mutex not poisoned");
+            let mut guard = self.lock_sessions();
             let rec = guard.get_mut(&target_name).ok_or_else(|| {
                 SshError::NotFound(format!("SSH session `{target_name}` closed concurrently"))
             })?;
@@ -693,7 +702,7 @@ impl SshTool {
 
         let specs = requested
             .iter()
-            .map(|f| format!("{} {}", f.flag, f.spec))
+            .map(|forward| format!("{} {}", forward.flag, forward.spec))
             .collect::<Vec<_>>()
             .join(", ");
         let text = format!(
@@ -728,7 +737,7 @@ impl SshTool {
         let requested = collect_requested_forwards(input)?;
 
         let (endpoint, to_stop) = {
-            let guard = self.sessions.lock().expect("sessions mutex not poisoned");
+            let guard = self.lock_sessions();
             let rec = guard.get(&target_name).ok_or_else(|| {
                 SshError::NotFound(format!("unknown SSH session `{target_name}`"))
             })?;
@@ -737,7 +746,7 @@ impl SshTool {
             } else {
                 rec.forwards
                     .iter()
-                    .filter(|f| requested.contains(f))
+                    .filter(|forward| requested.contains(forward))
                     .cloned()
                     .collect()
             };
@@ -750,11 +759,11 @@ impl SshTool {
 
         let removed_count = to_stop.len();
         let public_info = {
-            let mut guard = self.sessions.lock().expect("sessions mutex not poisoned");
+            let mut guard = self.lock_sessions();
             let rec = guard.get_mut(&target_name).ok_or_else(|| {
                 SshError::NotFound(format!("SSH session `{target_name}` closed concurrently"))
             })?;
-            rec.forwards.retain(|f| !to_stop.contains(f));
+            rec.forwards.retain(|forward| !to_stop.contains(forward));
             rec.to_public_info()
         };
 
@@ -839,7 +848,7 @@ impl SshTool {
         };
 
         let (endpoint, auth) = {
-            let guard = self.sessions.lock().expect("sessions mutex not poisoned");
+            let guard = self.lock_sessions();
             let rec = guard.get(&target_name).ok_or_else(|| {
                 SshError::NotFound(format!(
                     "unknown SSH session `{target_name}`; open it with op=\"connect\" first"
@@ -870,21 +879,23 @@ impl SshTool {
                     "max_output_bytes must be >= 1".to_owned(),
                 ));
             }
-            Some(b) => b.min(MAX_OUTPUT_BYTES_CAP),
+            Some(bytes) => bytes.min(MAX_OUTPUT_BYTES_CAP),
         };
 
         let effective_command = match &remote_cwd {
             Some(dir) if dir == "~" || dir == "~/" => {
                 format!("cd -- \"$HOME\" && ( {raw_cmd} )")
             }
-            Some(dir) if dir.starts_with("~/") => {
-                let rel = &dir[2..];
-                format!(
-                    "cd -- \"$HOME\"/{} && ( {raw_cmd} )",
-                    shell_single_quote(rel)
-                )
+            Some(dir) => {
+                if let Some(rel) = dir.strip_prefix("~/") {
+                    format!(
+                        "cd -- \"$HOME\"/{} && ( {raw_cmd} )",
+                        shell_single_quote(rel)
+                    )
+                } else {
+                    format!("cd -- {} && ( {raw_cmd} )", shell_single_quote(dir))
+                }
             }
-            Some(dir) => format!("cd -- {} && ( {raw_cmd} )", shell_single_quote(dir)),
             None => raw_cmd.to_owned(),
         };
 
@@ -913,15 +924,17 @@ impl SshTool {
             if !rendered.is_empty() && !rendered.ends_with('\n') {
                 rendered.push('\n');
             }
-            rendered.push_str(&format!(
-                "[SSH command timed out after {timeout_ms}ms and was terminated]"
-            ));
+            rendered.push_str("[SSH command timed out after ");
+            rendered.push_str(&timeout_ms.to_string());
+            rendered.push_str("ms and was terminated]");
         }
         if outcome.truncated {
             if !rendered.is_empty() && !rendered.ends_with('\n') {
                 rendered.push('\n');
             }
-            rendered.push_str(&format!("[output truncated to {max_output_bytes} bytes]"));
+            rendered.push_str("[output truncated to ");
+            rendered.push_str(&max_output_bytes.to_string());
+            rendered.push_str(" bytes]");
         }
         let is_error = outcome.timed_out || outcome.exit_code != Some(0);
         if rendered.is_empty() && is_error {
@@ -950,6 +963,10 @@ impl SshTool {
 #[async_trait]
 impl Tool for SshTool {
     fn descriptor(&self) -> ToolDescriptor {
+        #[expect(
+            clippy::expect_used,
+            reason = "the handle is a constant, valid identifier"
+        )]
         let ssh_handle = ResourceHandleId::new(OPENSSH_CLIENT_HANDLE).expect("static handle valid");
 
         ToolDescriptor {
@@ -1062,7 +1079,9 @@ impl Tool for SshTool {
         }
 
         let input: SshToolInput = serde_json::from_value(invocation.arguments_json.clone())
-            .map_err(|e| SdkError::InvalidArgument(format!("invalid ssh tool arguments: {e}")))?;
+            .map_err(|error| {
+                SdkError::InvalidArgument(format!("invalid ssh tool arguments: {error}"))
+            })?;
 
         ctx.progress
             .emit(format!("ssh op={}", input.op.as_str()), None, None)
@@ -1071,7 +1090,7 @@ impl Tool for SshTool {
         let out = match input.op {
             SshOp::Connect => self.handle_connect(&input, &invocation).await?,
             SshOp::Disconnect => self.handle_disconnect(&input).await?,
-            SshOp::List => self.handle_list()?,
+            SshOp::List => self.handle_list(),
             SshOp::Forward => self.handle_forward(&input, &invocation).await?,
             SshOp::Unforward => self.handle_unforward(&input).await?,
             SshOp::Exec => self.handle_exec(&input, &invocation, &mut ctx).await?,

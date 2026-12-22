@@ -50,19 +50,21 @@ impl PresentedHostKey {
         let expected_wire_type = canonical_wire_key_type(algorithm).ok_or_else(|| {
             SshError::InvalidArgument(format!("unsupported SSH host key algorithm `{algorithm}`"))
         })?;
-        if wire_blob.len() < 8 {
+        let Some(type_len_bytes) = wire_blob
+            .first_chunk::<4>()
+            .filter(|_| wire_blob.len() >= 8)
+        else {
             return Err(SshError::InvalidArgument(
                 "SSH host key wire blob truncated (< 8 bytes)".to_owned(),
             ));
-        }
-        let type_len =
-            u32::from_be_bytes([wire_blob[0], wire_blob[1], wire_blob[2], wire_blob[3]]) as usize;
+        };
+        let type_len = u32::from_be_bytes(*type_len_bytes) as usize;
         let type_end = 4usize.checked_add(type_len).ok_or_else(|| {
             SshError::InvalidArgument("SSH host key wire type length overflow".to_owned())
         })?;
         let actual_wire_type = wire_blob
             .get(4..type_end)
-            .and_then(|s| std::str::from_utf8(s).ok())
+            .and_then(|header| std::str::from_utf8(header).ok())
             .ok_or_else(|| {
                 SshError::InvalidArgument(
                     "SSH host key wire blob has malformed algorithm header".to_owned(),
@@ -86,13 +88,18 @@ impl PresentedHostKey {
     pub fn from_openssh_base64(algorithm: &str, b64: &str) -> Result<Self, SshError> {
         let wire_blob = base64::engine::general_purpose::STANDARD
             .decode(b64.trim())
-            .map_err(|e| {
-                SshError::InvalidArgument(format!("invalid base64 SSH host key blob: {e}"))
+            .map_err(|error| {
+                SshError::InvalidArgument(format!("invalid base64 SSH host key blob: {error}"))
             })?;
         Self::from_wire_blob(algorithm, wire_blob)
     }
 
     /// Construct a valid RFC 8709 `ssh-ed25519` public key from a 32-byte Ed25519 public key.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::expect_used,
+        reason = "the algorithm name is 11 bytes, and the blob is built here with the header `from_wire_blob` checks"
+    )]
     pub fn ed25519_from_raw_32(pubkey_bytes: [u8; 32]) -> Self {
         let alg = b"ssh-ed25519";
         let mut blob = Vec::with_capacity(4 + alg.len() + 4 + 32);
@@ -157,15 +164,17 @@ impl KnownHostsStore {
             }
 
             let mut parts = trimmed.split_whitespace();
-            let first = parts.next().unwrap();
+            let first = parts.next().ok_or_else(|| {
+                SshError::InvalidArgument(format!("empty known_hosts entry on line {line_no}"))
+            })?;
             let (revoked, is_ca, hosts_token) = if first.starts_with('@') {
                 let marker = first;
-                let Some(h) = parts.next() else {
+                let Some(hosts) = parts.next() else {
                     return Err(SshError::InvalidArgument(format!(
                         "malformed known_hosts marker on line {line_no}"
                     )));
                 };
-                (marker == "@revoked", marker == "@cert-authority", h)
+                (marker == "@revoked", marker == "@cert-authority", hosts)
             } else {
                 (false, false, first)
             };
@@ -195,7 +204,7 @@ impl KnownHostsStore {
             let host_patterns: Vec<String> = hosts_token
                 .split(',')
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|host| !host.is_empty())
                 .map(str::to_owned)
                 .collect();
             if host_patterns.is_empty() {
@@ -244,7 +253,9 @@ impl KnownHostsStore {
         };
         let decoded = base64::engine::general_purpose::STANDARD_NO_PAD
             .decode(b64_part.trim_end_matches('='))
-            .map_err(|e| SshError::InvalidArgument(format!("invalid SHA256 fingerprint: {e}")))?;
+            .map_err(|error| {
+                SshError::InvalidArgument(format!("invalid SHA256 fingerprint: {error}"))
+            })?;
         if decoded.len() != 32 {
             return Err(SshError::InvalidArgument(
                 "SHA256 fingerprint must decode to 32 bytes".to_owned(),
@@ -328,7 +339,7 @@ impl KnownHostsStore {
 fn canonical_known_host_pattern(host: &str, port: u16) -> String {
     let bare = host
         .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
+        .and_then(|inner| inner.strip_suffix(']'))
         .unwrap_or(host)
         .to_ascii_lowercase();
     if port == DEFAULT_SSH_PORT && !bare.contains(':') {
@@ -341,7 +352,7 @@ fn canonical_known_host_pattern(host: &str, port: u16) -> String {
 fn known_host_patterns_match(patterns: &[String], host: &str, port: u16) -> bool {
     let bare = host
         .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
+        .and_then(|inner| inner.strip_suffix(']'))
         .unwrap_or(host)
         .to_ascii_lowercase();
     let bracketed_with_port = format!("[{bare}]:{port}");
@@ -349,12 +360,12 @@ fn known_host_patterns_match(patterns: &[String], host: &str, port: u16) -> bool
     let mut positive = false;
     for pat in patterns {
         let neg = pat.starts_with('!');
-        let p = pat.strip_prefix('!').unwrap_or(pat).to_ascii_lowercase();
+        let host_glob = pat.strip_prefix('!').unwrap_or(pat).to_ascii_lowercase();
 
-        let is_match = if p.starts_with('[') && p.contains("]:") {
-            p == bracketed_with_port
+        let is_match = if host_glob.starts_with('[') && host_glob.contains("]:") {
+            host_glob == bracketed_with_port
         } else if port == DEFAULT_SSH_PORT {
-            simple_host_glob(&p, &bare)
+            simple_host_glob(&host_glob, &bare)
         } else {
             false
         };
@@ -373,27 +384,29 @@ fn simple_host_glob(pattern: &str, text: &str) -> bool {
     if !pattern.contains('*') && !pattern.contains('?') {
         return pattern == text;
     }
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti, mut star_pi, mut star_ti) = (0usize, 0usize, None, 0usize);
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_pi = Some(pi);
-            pi += 1;
-            star_ti = ti;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
+    let pattern_chars: Vec<char> = pattern.chars().collect();
+    let text_chars: Vec<char> = text.chars().collect();
+    let (mut pattern_idx, mut text_idx, mut last_star, mut retry_from) =
+        (0usize, 0usize, None, 0usize);
+    while let Some(actual) = text_chars.get(text_idx) {
+        let expected = pattern_chars.get(pattern_idx);
+        if expected == Some(&'?') || expected == Some(actual) {
+            pattern_idx += 1;
+            text_idx += 1;
+        } else if expected == Some(&'*') {
+            last_star = Some(pattern_idx);
+            pattern_idx += 1;
+            retry_from = text_idx;
+        } else if let Some(star_idx) = last_star {
+            pattern_idx = star_idx + 1;
+            retry_from += 1;
+            text_idx = retry_from;
         } else {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
+    while pattern_chars.get(pattern_idx) == Some(&'*') {
+        pattern_idx += 1;
     }
-    pi == p.len()
+    pattern_idx == pattern_chars.len()
 }

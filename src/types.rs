@@ -88,7 +88,7 @@ impl AuthMethod {
     pub fn secret_handle(&self) -> Option<&SecretHandleId> {
         match self {
             Self::Agent => None,
-            Self::KeyHandle(h) | Self::PasswordHandle(h) => Some(h),
+            Self::KeyHandle(handle) | Self::PasswordHandle(handle) => Some(handle),
         }
     }
 }
@@ -130,7 +130,7 @@ impl SshEndpoint {
             self.host.clone()
         };
         let user_prefix = match &self.username {
-            Some(u) => format!("{u}@"),
+            Some(username) => format!("{username}@"),
             None => String::new(),
         };
         let port_suffix = if self.explicit_port || self.port != DEFAULT_SSH_PORT {
@@ -273,7 +273,7 @@ pub fn describe_session(session: &SshSessionInfo) -> String {
         let specs = session
             .forwards
             .iter()
-            .map(|f| format!("{} {}", f.flag, f.spec))
+            .map(|forward| format!("{} {}", forward.flag, forward.spec))
             .collect::<Vec<_>>()
             .join(", ");
         format!(" · forwards: {specs}")

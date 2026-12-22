@@ -105,7 +105,10 @@ pub fn validate_ssh_host(raw: &str) -> Result<String, SshError> {
     }
 
     // Handle bracketed or unbracketed IPv6 literal (`[::1]` or `::1` or `2001:db8::1`).
-    let candidate = if let Some(inner) = raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+    let candidate = if let Some(inner) = raw
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
         if inner.is_empty() || inner.starts_with('-') {
             return Err(SshError::OptionInjectionBlocked(
                 "invalid bracketed IPv6 SSH host".to_owned(),
@@ -113,7 +116,7 @@ pub fn validate_ssh_host(raw: &str) -> Result<String, SshError> {
         }
         if !inner
             .chars()
-            .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+            .all(|ch| ch.is_ascii_hexdigit() || ch == ':' || ch == '.')
             || !inner.contains(':')
         {
             return Err(SshError::InvalidArgument(format!(
@@ -127,11 +130,11 @@ pub fn validate_ssh_host(raw: &str) -> Result<String, SshError> {
 
     if candidate.contains(':') {
         // Unbracketed IPv6 literal must contain >= 2 colons and only hex digits / colons / dots.
-        let colon_count = candidate.bytes().filter(|&b| b == b':').count();
+        let colon_count = candidate.bytes().filter(|&byte| byte == b':').count();
         if colon_count >= 2
             && candidate
                 .chars()
-                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+                .all(|ch| ch.is_ascii_hexdigit() || ch == ':' || ch == '.')
         {
             return Ok(candidate.to_owned());
         }
@@ -142,7 +145,7 @@ pub fn validate_ssh_host(raw: &str) -> Result<String, SshError> {
 
     if !candidate
         .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
     {
         return Err(SshError::OptionInjectionBlocked(format!(
             "SSH host `{raw}` contains forbidden metacharacters"
@@ -179,7 +182,7 @@ pub fn validate_ssh_user(raw: &str) -> Result<String, SshError> {
     }
     if !raw
         .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
     {
         return Err(SshError::OptionInjectionBlocked(format!(
             "SSH username `{raw}` contains forbidden characters"
@@ -208,16 +211,15 @@ pub fn validate_session_name(raw: &str) -> Result<String, SshError> {
     }
     if raw
         .chars()
-        .any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#'))
+        .any(|ch| ch.is_whitespace() || matches!(ch, '/' | '\\' | '?' | '#'))
     {
         return Err(SshError::InvalidArgument(format!(
             "SSH session name `{raw}` must not contain whitespace, slashes, `?`, or `#`"
         )));
     }
-    if !raw
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@' | ':' | '[' | ']'))
-    {
+    if !raw.chars().all(|ch| {
+        ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '@' | ':' | '[' | ']')
+    }) {
         return Err(SshError::OptionInjectionBlocked(format!(
             "SSH session name `{raw}` contains forbidden metacharacters"
         )));
@@ -244,14 +246,13 @@ pub fn parse_ssh_destination(raw: &str) -> Result<ParsedDestination, SshError> {
         ));
     }
 
-    let (username, rest) = match raw.rfind('@') {
-        Some(0) => {
+    let (username, rest) = match raw.rsplit_once('@') {
+        Some(("", _)) => {
             return Err(SshError::InvalidArgument(format!(
                 "invalid SSH destination `{raw}`: empty username before `@`"
             )));
         }
-        Some(at_idx) => {
-            let user_raw = &raw[..at_idx];
+        Some((user_raw, after_at)) => {
             if user_raw.contains(':') || user_raw.contains('@') {
                 return Err(SshError::RawSecretRejected(
                     "passwords or multi-hop `@` authorities are forbidden in SSH destination strings"
@@ -259,7 +260,7 @@ pub fn parse_ssh_destination(raw: &str) -> Result<ParsedDestination, SshError> {
                 ));
             }
             let validated_user = validate_ssh_user(user_raw)?;
-            (Some(validated_user), &raw[at_idx + 1..])
+            (Some(validated_user), after_at)
         }
         None => (None, raw),
     };
@@ -271,13 +272,14 @@ pub fn parse_ssh_destination(raw: &str) -> Result<ParsedDestination, SshError> {
     }
 
     let (host_part, port) = if let Some(after_open) = rest.strip_prefix('[') {
-        let close_idx = after_open.find(']').ok_or_else(|| {
-            SshError::InvalidArgument(format!(
-                "invalid SSH destination `{raw}`: unclosed IPv6 `[` bracket"
-            ))
-        })?;
-        let ipv6 = &rest[..=close_idx + 1];
-        let remainder = &after_open[close_idx + 1..];
+        let (ipv6, remainder) = after_open
+            .find(']')
+            .and_then(|close_idx| rest.split_at_checked(close_idx + 2))
+            .ok_or_else(|| {
+                SshError::InvalidArgument(format!(
+                    "invalid SSH destination `{raw}`: unclosed IPv6 `[` bracket"
+                ))
+            })?;
         let parsed_port = if remainder.is_empty() {
             None
         } else if let Some(port_str) = remainder.strip_prefix(':') {
@@ -288,15 +290,13 @@ pub fn parse_ssh_destination(raw: &str) -> Result<ParsedDestination, SshError> {
             )));
         };
         (ipv6, parsed_port)
-    } else if let Some(colon_idx) = rest.rfind(':') {
-        if rest.find(':') == Some(colon_idx) {
-            let host_slice = &rest[..colon_idx];
-            let port_slice = &rest[colon_idx + 1..];
-            let p = parse_port_str(port_slice, "destination")?;
-            (host_slice, Some(p))
-        } else {
+    } else if let Some((host_slice, port_slice)) = rest.rsplit_once(':') {
+        if host_slice.contains(':') {
             // Multiple colons without brackets -> unbracketed IPv6 literal with no port.
             (rest, None)
+        } else {
+            let parsed_port = parse_port_str(port_slice, "destination")?;
+            (host_slice, Some(parsed_port))
         }
     } else {
         (rest, None)
@@ -311,7 +311,7 @@ pub fn parse_ssh_destination(raw: &str) -> Result<ParsedDestination, SshError> {
 }
 
 pub fn parse_port_str(raw: &str, label: &str) -> Result<u16, SshError> {
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(SshError::InvalidArgument(format!(
             "invalid SSH {label} port `{raw}`: must be an integer 1..=65535"
         )));
@@ -395,21 +395,21 @@ pub fn parse_port_forward_str(
         ));
     }
 
-    let (fwd_type, rest_raw) = if let Some(r) = trimmed
+    let (fwd_type, rest_raw) = if let Some(rest) = trimmed
         .strip_prefix("-L")
         .or_else(|| trimmed.strip_prefix("-l"))
     {
-        (SshForwardType::Local, r.trim())
-    } else if let Some(r) = trimmed
+        (SshForwardType::Local, rest.trim())
+    } else if let Some(rest) = trimmed
         .strip_prefix("-R")
         .or_else(|| trimmed.strip_prefix("-r"))
     {
-        (SshForwardType::Remote, r.trim())
-    } else if let Some(r) = trimmed
+        (SshForwardType::Remote, rest.trim())
+    } else if let Some(rest) = trimmed
         .strip_prefix("-D")
         .or_else(|| trimmed.strip_prefix("-d"))
     {
-        (SshForwardType::Dynamic, r.trim())
+        (SshForwardType::Dynamic, rest.trim())
     } else if let Some((prefix, after)) = trimmed.split_once(':') {
         match prefix.to_ascii_lowercase().as_str() {
             "l" | "local" => (SshForwardType::Local, after.trim()),
@@ -631,7 +631,7 @@ pub fn enforce_port_forward_policy(
             if !is_loopback_host(target_host) {
                 let bare_target = target_host
                     .strip_prefix('[')
-                    .and_then(|s| s.strip_suffix(']'))
+                    .and_then(|rest| rest.strip_suffix(']'))
                     .unwrap_or(target_host);
                 verify_network_connect_capability(bare_target, target_port, granted_capabilities)?;
             }
@@ -650,7 +650,7 @@ pub fn verify_network_connect_capability(
 ) -> Result<(), SshError> {
     let bare = resolved_host
         .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
+        .and_then(|rest| rest.strip_suffix(']'))
         .unwrap_or(resolved_host);
     let host_fmt = if bare.contains(':') {
         format!("[{bare}]")
@@ -676,7 +676,7 @@ pub fn verify_network_connect_capability(
                 || origin.eq_ignore_ascii_case(&expected_bare)
                 || expected_default_host
                     .as_deref()
-                    .is_some_and(|d| origin.eq_ignore_ascii_case(d))
+                    .is_some_and(|expected| origin.eq_ignore_ascii_case(expected))
                 || origin == &wildcard_port
                 || origin == "tcp://*:*"
         }
