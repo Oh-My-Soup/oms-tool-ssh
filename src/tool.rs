@@ -1073,19 +1073,7 @@ impl SshTool {
         };
 
         let effective_command = match &remote_cwd {
-            Some(dir) if dir == "~" || dir == "~/" => {
-                format!("cd -- \"$HOME\" && ( {raw_cmd} )")
-            }
-            Some(dir) => {
-                if let Some(rel) = dir.strip_prefix("~/") {
-                    format!(
-                        "cd -- \"$HOME\"/{} && ( {raw_cmd} )",
-                        shell_single_quote(rel)
-                    )
-                } else {
-                    format!("cd -- {} && ( {raw_cmd} )", shell_single_quote(dir))
-                }
-            }
+            Some(dir) => command_in_directory(dir, raw_cmd),
             None => raw_cmd.to_owned(),
         };
 
@@ -1159,6 +1147,21 @@ impl SshTool {
             artifacts: Vec::new(),
         })
     }
+}
+
+/// `command` for the remote shell, run in `dir`. A leading `~` is the home directory.
+///
+/// The closing parenthesis has a line of its own, because the command can end with a comment or a
+/// here-document.
+fn command_in_directory(dir: &str, command: &str) -> String {
+    let target = if dir == "~" {
+        "\"$HOME\"".to_owned()
+    } else if let Some(below_home) = dir.strip_prefix("~/") {
+        format!("\"$HOME\"/{}", shell_single_quote(below_home))
+    } else {
+        shell_single_quote(dir)
+    };
+    format!("cd -- {target} && ( {command}\n)")
 }
 
 /// The end of the output, short enough for an error message.

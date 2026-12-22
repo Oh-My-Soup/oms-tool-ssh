@@ -163,7 +163,7 @@ async fn connect_describe_linux_and_windows_compat_port_forwards_ssh_uri_exec_an
     mock_transport.set_command_response(
         "prod.example.com",
         22,
-        "cd -- '/var/log' && ( tail -n 1 app.log )",
+        "cd -- '/var/log' && ( tail -n 1 app.log\n)",
         SshExecOutcome {
             exit_code: Some(0),
             stdout: "2026-12-18 INFO service healthy\n".to_owned(),
@@ -1212,11 +1212,11 @@ async fn percent_decoded_control_and_bidi_uri_rejected_and_remote_cd_grouped_wit
     assert_eq!(executed.len(), 2);
     assert_eq!(
         executed[0].command,
-        "cd -- '/var/log' && ( echo one; echo two )"
+        "cd -- '/var/log' && ( echo one; echo two\n)"
     );
     assert_eq!(
         executed[1].command,
-        "cd -- \"$HOME\"/'app/sub' && ( pwd; ls )"
+        "cd -- \"$HOME\"/'app/sub' && ( pwd; ls\n)"
     );
 }
 
@@ -1597,4 +1597,43 @@ async fn exec_output_contains_no_terminal_control_sequences() {
         text.starts_with("src\tdone\n[stderr]\ndenied\n[output truncated"),
         "got {text:?}"
     );
+}
+
+#[cfg(unix)] // The command is for the shell of the remote host, and `/bin/sh` stands in for it.
+#[tokio::test]
+async fn a_command_in_a_directory_can_end_with_a_comment_or_a_here_document() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let key = PresentedHostKey::ed25519_from_raw_32([0x55; 32]);
+    let mut known_hosts = KnownHostsStore::new();
+    known_hosts.pin_host_key("h.example", 22, &key);
+    let mock = MockSshTransport::new();
+    mock.register_host("h.example", 22, key, SshHostInfo::linux_bash());
+    let tool = SshTool::new(
+        SshToolConfig::new(tmp.path())
+            .with_known_hosts(known_hosts)
+            .with_transport(Arc::new(mock.clone())),
+    );
+    let run = async |args: serde_json::Value| {
+        tool.execute(
+            make_invocation_with_caps(1, args, vec![tcp_cap("h.example", 22)]),
+            make_ctx(1),
+        )
+        .await
+        .expect("call")
+    };
+    run(serde_json::json!({ "op": "connect", "host": "h.example", "name": "box" })).await;
+    for command in ["echo hi # a comment", "cat <<END\nhi\nEND"] {
+        run(serde_json::json!({ "op": "exec", "uri": "ssh://box/usr", "command": command })).await;
+        let sent = mock.executed_commands().pop().expect("a command").command;
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", &sent])
+            .output()
+            .expect("run sh");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "hi\n",
+            "`{sent}`: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
