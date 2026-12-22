@@ -15,6 +15,7 @@ use oms_confinement::{
 use oms_sdk::CancelSignal;
 
 use super::{
+    installed_client::keyscan_program,
     openssh_command::{BuiltOpenSshCommand, OpenSshCommandBuilder},
     ssh_transport::{SshExecOutcome, SshTransport},
 };
@@ -80,6 +81,11 @@ impl ConfinedOpenSshTransport {
     pub fn with_keyscan_program(mut self, program: impl Into<PathBuf>) -> Self {
         self.keyscan_program = Some(program.into());
         self
+    }
+
+    /// Like [`Self::with_keyscan_program`], with the program that belongs to the installed client.
+    pub fn with_installed_keyscan(self) -> Self {
+        self.with_keyscan_program(keyscan_program())
     }
 
     #[expect(

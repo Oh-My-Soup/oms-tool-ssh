@@ -36,7 +36,7 @@ use crate::{
     ssh_config::SshConfigFile,
     transport::{
         ConfinedOpenSshTransport, OpenSshCommandBuilder, OpenSshExecutionMode, SshTransport,
-        installed_client::{default_agent, keyscan_program},
+        installed_client::default_agent,
     },
     uri::resolve_ssh_uri,
 };
@@ -185,7 +185,7 @@ impl SshToolConfig {
                 self.workspace_dir.clone(),
                 OpenSshExecutionMode::CleanEnvProcess,
             )
-            .with_keyscan_program(keyscan_program()),
+            .with_installed_keyscan(),
         );
         self.known_hosts_file = Some(known_hosts_file);
         self
@@ -449,7 +449,8 @@ impl SshTool {
         KnownHostsStore::parse_user_known_hosts(&content).map(Arc::new)
     }
 
-    /// One pinned key is enough, but a revoked key refuses the host.
+    /// One pinned key is enough, but a revoked key refuses the host. A host that is not in
+    /// `known_hosts` is refused without contacting it.
     async fn verify_endpoint_host_key(&self, endpoint: &SshEndpoint) -> Result<String, SshError> {
         let known_hosts = self.current_known_hosts()?;
         let mut fingerprint = None;
@@ -457,6 +458,9 @@ impl SshTool {
             host: endpoint.host.clone(),
             port: endpoint.port,
         };
+        if !known_hosts.names_host(&endpoint.host, endpoint.port) {
+            return Err(refusal);
+        }
         for presented in self.config.transport.fetch_host_keys(endpoint).await? {
             match known_hosts.verify_host_key(&endpoint.host, endpoint.port, &presented) {
                 Ok(verified) => {

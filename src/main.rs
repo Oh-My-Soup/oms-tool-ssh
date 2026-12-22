@@ -128,11 +128,10 @@ fn main() -> ExitCode {
         OpenSshExecutionMode::CleanEnvProcess
     };
     let builder = OpenSshCommandBuilder::for_installed_client(kh_file);
-    let transport = Arc::new(ConfinedOpenSshTransport::new(
-        builder,
-        opts.workspace_dir.clone(),
-        mode,
-    ));
+    let transport = Arc::new(
+        ConfinedOpenSshTransport::new(builder, opts.workspace_dir.clone(), mode)
+            .with_installed_keyscan(),
+    );
 
     let mut config = SshToolConfig::new(opts.workspace_dir)
         .with_known_hosts(known_hosts)

@@ -853,10 +853,19 @@ async fn confined_protobuf_stdio_rpc_server_roundtrip() {
     let kh_path = tmp.path().join("known_hosts");
     let cfg_path = tmp.path().join("ssh_config");
 
+    // Nobody listens on this port once the listener is gone.
+    let closed_port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|listener| listener.local_addr())
+        .expect("a free port")
+        .port();
     let pinned_key = PresentedHostKey::ed25519_from_raw_32([0x33; 32]);
     std::fs::write(
         &kh_path,
-        format!("{}\n", pinned_key.to_known_hosts_line("10.10.0.5", 2222)),
+        format!(
+            "{}\n{}\n",
+            pinned_key.to_known_hosts_line("10.10.0.5", 2222),
+            pinned_key.to_known_hosts_line("127.0.0.1", closed_port)
+        ),
     )
     .unwrap();
     std::fs::write(
@@ -957,7 +966,24 @@ async fn confined_protobuf_stdio_rpc_server_roundtrip() {
         ))
         .await
         .expect_err("unpinned host over RPC must fail closed");
-    assert!(matches!(unpinned_err, SdkError::CapabilityDenied(_)));
+    assert!(
+        matches!(&unpinned_err, SdkError::CapabilityDenied(reason) if reason.contains("UnknownHostKey")),
+        "{unpinned_err:?}"
+    );
+
+    // 4. The key of a pinned host is asked from the server.
+    let unreachable_err = client
+        .invoke_tool(make_invocation_with_caps(
+            103,
+            serde_json::json!({ "op": "connect", "host": format!("127.0.0.1:{closed_port}") }),
+            vec![tcp_cap("127.0.0.1", closed_port)],
+        ))
+        .await
+        .expect_err("nobody answers");
+    assert!(
+        !unreachable_err.to_string().contains("UnknownHostKey"),
+        "{unreachable_err:?}"
+    );
 
     client.shutdown();
     drop(client);

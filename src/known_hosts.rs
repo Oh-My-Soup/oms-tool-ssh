@@ -31,7 +31,7 @@ fn canonical_wire_key_type(alg: &str) -> Option<&'static str> {
     }
 }
 
-///Compute OpenSSH standard `SHA256:<base64-no-pad>` fingerprint over a raw RFC 4253 key blob.
+/// Compute OpenSSH standard `SHA256:<base64-no-pad>` fingerprint over a raw RFC 4253 key blob.
 pub fn compute_openssh_sha256_fingerprint(wire_blob: &[u8]) -> String {
     let digest = Sha256::digest(wire_blob);
     let b64 = base64::engine::general_purpose::STANDARD_NO_PAD.encode(digest);
@@ -164,6 +164,15 @@ struct KnownHostEntry {
     algorithm: String,
     sha256_fingerprint: String,
     revoked: bool,
+}
+
+impl KnownHostEntry {
+    fn names_host(&self, host: &str, port: u16) -> bool {
+        self.hashed_host.as_ref().map_or_else(
+            || known_host_patterns_match(&self.host_patterns, host, port, self.revoked),
+            |hashed| hashed.matches(host, port),
+        )
+    }
 }
 
 /// Verified `known_hosts` store enforcing mandatory host-key pinning (`StrictHostKeyChecking=yes`,
@@ -345,6 +354,13 @@ impl KnownHostsStore {
         Ok(())
     }
 
+    /// Whether any pin or revocation is for `(host, port)`.
+    pub(crate) fn names_host(&self, host: &str, port: u16) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.names_host(host, port))
+    }
+
     /// Verify `presented` against pinned entries for `(host, port)`.
     ///
     /// - Fails closed with [`SshError::RevokedHostKey`] if a matching `@revoked` entry exists.
@@ -360,11 +376,7 @@ impl KnownHostsStore {
         let mut matched_valid = false;
 
         for entry in &self.entries {
-            let names_host = entry.hashed_host.as_ref().map_or_else(
-                || known_host_patterns_match(&entry.host_patterns, host, port, entry.revoked),
-                |hashed| hashed.matches(host, port),
-            );
-            if !names_host {
+            if !entry.names_host(host, port) {
                 continue;
             }
             if entry.revoked {
