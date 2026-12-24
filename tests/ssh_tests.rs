@@ -1790,3 +1790,657 @@ async fn every_open_port_forward_belongs_to_a_session() {
     late.expect_err("the session was closed before the forward was open");
     assert_eq!(ports(), Vec::<u16>::new(), "there is no session");
 }
+
+#[derive(Default)]
+struct CoordinatedHooks {
+    connected_hosts: std::collections::BTreeSet<(String, u16)>,
+    close_calls: Vec<(String, u16)>,
+    open_barrier: Option<Arc<tokio::sync::Barrier>>,
+    pause_open_host: Option<(String, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    pause_after_forward_port: Option<(u16, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    fail_open_host: Option<String>,
+    fail_start_forward_port: Option<u16>,
+    fail_stop_forward_port: Option<u16>,
+}
+
+/// Deterministic transport wrapper that coordinates concurrent calls and records host lifecycle.
+#[derive(Clone)]
+struct CoordinatedMockTransport {
+    inner: MockSshTransport,
+    hooks: Arc<std::sync::Mutex<CoordinatedHooks>>,
+}
+
+impl CoordinatedMockTransport {
+    fn new(inner: MockSshTransport) -> Self {
+        Self {
+            inner,
+            hooks: Arc::new(std::sync::Mutex::new(CoordinatedHooks::default())),
+        }
+    }
+
+    fn is_connected(&self, host: &str, port: u16) -> bool {
+        self.hooks
+            .lock()
+            .expect("hooks lock")
+            .connected_hosts
+            .contains(&(host.to_ascii_lowercase(), port))
+    }
+
+    fn close_count(&self, host: &str, port: u16) -> usize {
+        let target = (host.to_ascii_lowercase(), port);
+        self.hooks
+            .lock()
+            .expect("hooks lock")
+            .close_calls
+            .iter()
+            .filter(|entry| **entry == target)
+            .count()
+    }
+
+    fn active_ports(&self, host: &str, port: u16) -> Vec<u16> {
+        self.inner
+            .active_forwards(host, port)
+            .into_iter()
+            .map(|forward| forward.listen_port)
+            .collect()
+    }
+}
+
+#[async_trait]
+impl SshTransport for CoordinatedMockTransport {
+    async fn fetch_host_key(&self, endpoint: &SshEndpoint) -> Result<PresentedHostKey, SshError> {
+        self.inner.fetch_host_key(endpoint).await
+    }
+
+    async fn open_connection(
+        &self,
+        endpoint: &SshEndpoint,
+        auth: &AuthMethod,
+        compat: bool,
+    ) -> Result<SshHostInfo, SshError> {
+        let (barrier, pause, fail_host) = {
+            let hooks = self.hooks.lock().expect("hooks lock");
+            let pause = hooks
+                .pause_open_host
+                .as_ref()
+                .filter(|(host, _, _)| host.eq_ignore_ascii_case(&endpoint.host))
+                .map(|(_, arrived, release)| (Arc::clone(arrived), Arc::clone(release)));
+            let fail = hooks
+                .fail_open_host
+                .as_deref()
+                .is_some_and(|host| host.eq_ignore_ascii_case(&endpoint.host));
+            (hooks.open_barrier.clone(), pause, fail)
+        };
+        if let Some(barrier) = barrier {
+            barrier.wait().await;
+        }
+        if let Some((arrived, release)) = pause {
+            arrived.notify_one();
+            release.notified().await;
+        }
+        if fail_host {
+            return Err(SshError::Transport(format!(
+                "simulated open_connection failure for `{}`",
+                endpoint.host
+            )));
+        }
+        let info = self.inner.open_connection(endpoint, auth, compat).await?;
+        self.hooks
+            .lock()
+            .expect("hooks lock")
+            .connected_hosts
+            .insert((endpoint.host.to_ascii_lowercase(), endpoint.port));
+        Ok(info)
+    }
+
+    async fn start_forward(
+        &self,
+        endpoint: &SshEndpoint,
+        forward: &SshPortForward,
+    ) -> Result<(), SshError> {
+        let (fail_port, pause) = {
+            let hooks = self.hooks.lock().expect("hooks lock");
+            let pause = hooks
+                .pause_after_forward_port
+                .as_ref()
+                .filter(|(port, _, _)| *port == forward.listen_port)
+                .map(|(_, arrived, release)| (Arc::clone(arrived), Arc::clone(release)));
+            (hooks.fail_start_forward_port, pause)
+        };
+        if fail_port == Some(forward.listen_port) {
+            return Err(SshError::Transport(format!(
+                "simulated start_forward failure on port {}",
+                forward.listen_port
+            )));
+        }
+        self.inner.start_forward(endpoint, forward).await?;
+        if let Some((arrived, release)) = pause {
+            arrived.notify_one();
+            release.notified().await;
+        }
+        Ok(())
+    }
+
+    async fn stop_forward(
+        &self,
+        endpoint: &SshEndpoint,
+        forward: &SshPortForward,
+    ) -> Result<(), SshError> {
+        let fail_port = self
+            .hooks
+            .lock()
+            .expect("hooks lock")
+            .fail_stop_forward_port;
+        if fail_port == Some(forward.listen_port) {
+            return Err(SshError::Transport(format!(
+                "simulated stop_forward failure on port {}",
+                forward.listen_port
+            )));
+        }
+        self.inner.stop_forward(endpoint, forward).await
+    }
+
+    async fn exec_command(
+        &self,
+        endpoint: &SshEndpoint,
+        auth: &AuthMethod,
+        command: &str,
+        timeout: Duration,
+        max_output_bytes: usize,
+        cancel: &mut CancelSignal,
+    ) -> Result<SshExecOutcome, SshError> {
+        self.inner
+            .exec_command(endpoint, auth, command, timeout, max_output_bytes, cancel)
+            .await
+    }
+
+    async fn close_connection(&self, endpoint: &SshEndpoint) -> Result<(), SshError> {
+        self.inner.close_connection(endpoint).await?;
+        let key = (endpoint.host.to_ascii_lowercase(), endpoint.port);
+        let mut hooks = self.hooks.lock().expect("hooks lock");
+        hooks.connected_hosts.remove(&key);
+        hooks.close_calls.push(key);
+        Ok(())
+    }
+}
+
+fn coordinated_tool(
+    workspace: &Path,
+    hosts: &[(&str, u8)],
+) -> (SshTool, CoordinatedMockTransport, Vec<CapabilitySpec>) {
+    let mock = MockSshTransport::new();
+    let mut known_hosts = KnownHostsStore::new();
+    let mut caps = Vec::new();
+    for &(host, seed) in hosts {
+        let key = PresentedHostKey::ed25519_from_raw_32([seed; 32]);
+        known_hosts.pin_host_key(host, 22, &key);
+        mock.register_host(host, 22, key, SshHostInfo::linux_bash());
+        caps.push(tcp_cap(host, 22));
+    }
+    let transport = CoordinatedMockTransport::new(mock);
+    let tool = SshTool::new(
+        SshToolConfig::new(workspace)
+            .with_known_hosts(known_hosts)
+            .with_transport(Arc::new(transport.clone())),
+    );
+    (tool, transport, caps)
+}
+
+#[tokio::test]
+async fn concurrent_connect_for_same_session_name_rejects_different_host_without_leaking() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (tool, transport, caps) =
+        coordinated_tool(tmp.path(), &[("a.example", 0x61), ("b.example", 0x62)]);
+
+    let arrived_b = Arc::new(tokio::sync::Notify::new());
+    let release_b = Arc::new(tokio::sync::Notify::new());
+    {
+        let mut hooks = transport.hooks.lock().expect("hooks lock");
+        hooks.open_barrier = Some(Arc::new(tokio::sync::Barrier::new(2)));
+        hooks.pause_open_host = Some((
+            "b.example".to_owned(),
+            Arc::clone(&arrived_b),
+            Arc::clone(&release_b),
+        ));
+    }
+
+    let tool_a = tool.clone();
+    let caps_a = caps.clone();
+    let connect_a = tokio::spawn(async move {
+        let res = tool_a
+            .execute(
+                make_invocation_with_caps(
+                    700,
+                    serde_json::json!({
+                        "op": "connect",
+                        "host": "a.example",
+                        "name": "shared",
+                        "forward": "D:1081"
+                    }),
+                    caps_a,
+                ),
+                make_ctx(700),
+            )
+            .await;
+        // Let b.example proceed only after a.example has committed its session record.
+        arrived_b.notified().await;
+        release_b.notify_one();
+        res
+    });
+
+    let tool_b = tool.clone();
+    let caps_b = caps.clone();
+    let connect_b = tokio::spawn(async move {
+        tool_b
+            .execute(
+                make_invocation_with_caps(
+                    701,
+                    serde_json::json!({
+                        "op": "connect",
+                        "host": "b.example",
+                        "name": "shared",
+                        "forward": "D:1082"
+                    }),
+                    caps_b,
+                ),
+                make_ctx(701),
+            )
+            .await
+    });
+
+    let result_a = connect_a.await.expect("join a");
+    let result_b = connect_b.await.expect("join b");
+
+    result_a.expect("first connect to a.example must succeed");
+    let err_b = result_b.expect_err("second connect to different host b.example must be rejected");
+    assert!(
+        matches!(&err_b, SdkError::InvalidArgument(msg) if msg.contains("a.example")),
+        "expected InvalidArgument naming a.example, got {err_b:?}"
+    );
+
+    let open = tool.open_session_endpoints();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open["shared"].host, "a.example");
+
+    let listed = tool
+        .execute(
+            make_invocation_with_caps(702, serde_json::json!({ "op": "list" }), caps),
+            make_ctx(702),
+        )
+        .await
+        .expect("list");
+    let session = &listed.details_json["sessions"][0];
+    assert_eq!(session["address"], "a.example");
+    let listed_ports: Vec<u64> = session["forwards"]
+        .as_array()
+        .expect("forwards array")
+        .iter()
+        .map(|fwd| fwd["listenPort"].as_u64().expect("listenPort"))
+        .collect();
+    assert_eq!(listed_ports, [1081]);
+
+    assert!(
+        transport.is_connected("a.example", 22),
+        "a.example must remain connected"
+    );
+    assert_eq!(transport.active_ports("a.example", 22), [1081]);
+    assert!(
+        !transport.is_connected("b.example", 22),
+        "b.example connection must be closed on conflict"
+    );
+    assert_eq!(transport.close_count("b.example", 22), 1);
+    assert_eq!(transport.active_ports("b.example", 22), Vec::<u16>::new());
+}
+
+#[tokio::test]
+async fn concurrent_disconnect_does_not_close_host_connection_while_sibling_connect_is_in_flight() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (tool, transport, caps) = coordinated_tool(tmp.path(), &[("h.example", 0x63)]);
+
+    // 1. Open "one" on h.example with D:1081.
+    tool.execute(
+        make_invocation_with_caps(
+            710,
+            serde_json::json!({
+                "op": "connect",
+                "host": "h.example",
+                "name": "one",
+                "forward": "D:1081"
+            }),
+            caps.clone(),
+        ),
+        make_ctx(710),
+    )
+    .await
+    .expect("connect one");
+
+    // 2. Start "two" on h.example with D:1082 and pause after start_forward(1082), before commit.
+    let arrived = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    transport
+        .hooks
+        .lock()
+        .expect("hooks lock")
+        .pause_after_forward_port = Some((1082, Arc::clone(&arrived), Arc::clone(&release)));
+
+    let tool_two = tool.clone();
+    let caps_two = caps.clone();
+    let connect_two = tokio::spawn(async move {
+        tool_two
+            .execute(
+                make_invocation_with_caps(
+                    711,
+                    serde_json::json!({
+                        "op": "connect",
+                        "host": "h.example",
+                        "name": "two",
+                        "forward": "D:1082"
+                    }),
+                    caps_two,
+                ),
+                make_ctx(711),
+            )
+            .await
+    });
+
+    arrived.notified().await;
+    // Disconnect "one" completely while "two" has already opened and forwarded but not yet committed.
+    tool.execute(
+        make_invocation_with_caps(
+            712,
+            serde_json::json!({ "op": "disconnect", "name": "one" }),
+            caps.clone(),
+        ),
+        make_ctx(712),
+    )
+    .await
+    .expect("disconnect one");
+    release.notify_one();
+
+    connect_two
+        .await
+        .expect("join two")
+        .expect("connect two must succeed");
+
+    assert!(
+        transport.is_connected("h.example", 22),
+        "disconnect of sibling session must not tear down h.example while connect is in flight"
+    );
+    assert_eq!(transport.close_count("h.example", 22), 0);
+    assert_eq!(transport.active_ports("h.example", 22), [1082]);
+    assert_eq!(
+        tool.open_session_endpoints()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>(),
+        ["two"]
+    );
+
+    // 3. If the in-flight connect subsequently fails after the last open session disconnected,
+    //    the deferred close must still run so h.example is not leaked!
+    let arrived_fail = Arc::new(tokio::sync::Notify::new());
+    let release_fail = Arc::new(tokio::sync::Notify::new());
+    {
+        let mut hooks = transport.hooks.lock().expect("hooks lock");
+        hooks.pause_after_forward_port = None;
+        hooks.pause_open_host = Some((
+            "h.example".to_owned(),
+            Arc::clone(&arrived_fail),
+            Arc::clone(&release_fail),
+        ));
+        hooks.fail_open_host = Some("h.example".to_owned());
+    }
+
+    let tool_three = tool.clone();
+    let caps_three = caps.clone();
+    let connect_three = tokio::spawn(async move {
+        tool_three
+            .execute(
+                make_invocation_with_caps(
+                    713,
+                    serde_json::json!({
+                        "op": "connect",
+                        "host": "h.example",
+                        "name": "three"
+                    }),
+                    caps_three,
+                ),
+                make_ctx(713),
+            )
+            .await
+    });
+
+    arrived_fail.notified().await;
+    tool.execute(
+        make_invocation_with_caps(
+            714,
+            serde_json::json!({ "op": "disconnect", "name": "two" }),
+            caps,
+        ),
+        make_ctx(714),
+    )
+    .await
+    .expect("disconnect two");
+    release_fail.notify_one();
+
+    connect_three
+        .await
+        .expect("join three")
+        .expect_err("simulated open_connection failure must fail");
+    assert!(
+        !transport.is_connected("h.example", 22),
+        "deferred close must run once failing in-flight connect exits"
+    );
+    assert_eq!(transport.close_count("h.example", 22), 1);
+}
+
+#[tokio::test]
+async fn disconnect_and_unforward_preserve_shared_forwards_and_update_incrementally_on_error() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (tool, transport, caps) = coordinated_tool(tmp.path(), &[("h.example", 0x64)]);
+
+    let exec_call = |call_id: u64, args: serde_json::Value| {
+        tool.execute(
+            make_invocation_with_caps(call_id, args, caps.clone()),
+            make_ctx(call_id),
+        )
+    };
+
+    exec_call(
+        720,
+        serde_json::json!({
+            "op": "connect",
+            "host": "h.example",
+            "name": "one",
+            "forward": ["D:1081", "D:1082"]
+        }),
+    )
+    .await
+    .expect("connect one");
+
+    exec_call(
+        721,
+        serde_json::json!({
+            "op": "connect",
+            "host": "root@h.example",
+            "name": "two",
+            "forward": ["D:1081", "D:1083"]
+        }),
+    )
+    .await
+    .expect("connect two");
+
+    assert_eq!(transport.active_ports("h.example", 22), [1081, 1082, 1083]);
+
+    // 1. Unforwarding D:1081 from "one" must detach it from "one" without stopping it on the host
+    //    because sibling session "two" still references D:1081.
+    let unforward_shared = exec_call(
+        722,
+        serde_json::json!({
+            "op": "unforward",
+            "name": "one",
+            "forward": "D:1081"
+        }),
+    )
+    .await
+    .expect("unforward shared");
+    assert_eq!(unforward_shared.details_json["removed"], 1);
+    assert_eq!(transport.active_ports("h.example", 22), [1081, 1082, 1083]);
+
+    // 2. Re-attach D:1081 to "one" and disconnect "one": only D:1082 is unused and stopped,
+    //    while shared D:1081 and sibling D:1083 remain open on the transport.
+    exec_call(
+        723,
+        serde_json::json!({
+            "op": "forward",
+            "name": "one",
+            "forward": "D:1081"
+        }),
+    )
+    .await
+    .expect("re-forward D:1081 on one");
+    exec_call(
+        724,
+        serde_json::json!({ "op": "disconnect", "name": "one" }),
+    )
+    .await
+    .expect("disconnect one");
+    assert!(transport.is_connected("h.example", 22));
+    assert_eq!(transport.active_ports("h.example", 22), [1081, 1083]);
+
+    // 3. A failed connect/start_forwards rollback must also not stop D:1081 used by "two".
+    transport
+        .hooks
+        .lock()
+        .expect("hooks lock")
+        .fail_start_forward_port = Some(9999);
+    exec_call(
+        725,
+        serde_json::json!({
+            "op": "connect",
+            "host": "h.example",
+            "name": "three",
+            "forward": ["D:1081", "D:9999"]
+        }),
+    )
+    .await
+    .expect_err("port 9999 fails");
+    assert_eq!(transport.active_ports("h.example", 22), [1081, 1083]);
+
+    // 4. Partial error during unforward must remove already-stopped D:1081 from "two" while
+    //    retaining D:1083 which failed to stop.
+    {
+        let mut hooks = transport.hooks.lock().expect("hooks lock");
+        hooks.fail_start_forward_port = None;
+        hooks.fail_stop_forward_port = Some(1083);
+    }
+    exec_call(726, serde_json::json!({ "op": "unforward", "name": "two" }))
+        .await
+        .expect_err("stopping D:1083 fails");
+
+    assert_eq!(transport.active_ports("h.example", 22), [1083]);
+    let listed = exec_call(727, serde_json::json!({ "op": "list" }))
+        .await
+        .expect("list");
+    let two_ports: Vec<u64> = listed.details_json["sessions"][0]["forwards"]
+        .as_array()
+        .expect("forwards")
+        .iter()
+        .map(|fwd| fwd["listenPort"].as_u64().expect("listenPort"))
+        .collect();
+    assert_eq!(
+        two_ports,
+        [1083],
+        "already-stopped D:1081 must not remain listed on session two after partial unforward error"
+    );
+}
+
+#[tokio::test]
+async fn forward_does_not_attach_stale_forwards_after_session_name_is_rebound() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (tool, transport, caps) =
+        coordinated_tool(tmp.path(), &[("a.example", 0x65), ("b.example", 0x66)]);
+
+    tool.execute(
+        make_invocation_with_caps(
+            730,
+            serde_json::json!({ "op": "connect", "host": "a.example", "name": "box" }),
+            caps.clone(),
+        ),
+        make_ctx(730),
+    )
+    .await
+    .expect("connect a");
+
+    let arrived = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    transport
+        .hooks
+        .lock()
+        .expect("hooks lock")
+        .pause_after_forward_port = Some((1084, Arc::clone(&arrived), Arc::clone(&release)));
+
+    let tool_fwd = tool.clone();
+    let caps_fwd = caps.clone();
+    let forward_task = tokio::spawn(async move {
+        tool_fwd
+            .execute(
+                make_invocation_with_caps(
+                    731,
+                    serde_json::json!({
+                        "op": "forward",
+                        "name": "box",
+                        "forward": "D:1084"
+                    }),
+                    caps_fwd,
+                ),
+                make_ctx(731),
+            )
+            .await
+    });
+
+    arrived.notified().await;
+    tool.execute(
+        make_invocation_with_caps(
+            732,
+            serde_json::json!({ "op": "disconnect", "name": "box" }),
+            caps.clone(),
+        ),
+        make_ctx(732),
+    )
+    .await
+    .expect("disconnect a");
+    tool.execute(
+        make_invocation_with_caps(
+            733,
+            serde_json::json!({ "op": "connect", "host": "b.example", "name": "box" }),
+            caps.clone(),
+        ),
+        make_ctx(733),
+    )
+    .await
+    .expect("connect b");
+    release.notify_one();
+
+    let err = forward_task
+        .await
+        .expect("join forward")
+        .expect_err("forward on replaced session must fail");
+    assert!(matches!(err, SdkError::NotFound(_)), "got {err:?}");
+
+    let listed = tool
+        .execute(
+            make_invocation_with_caps(734, serde_json::json!({ "op": "list" }), caps),
+            make_ctx(734),
+        )
+        .await
+        .expect("list");
+    assert_eq!(listed.details_json["sessions"][0]["address"], "b.example");
+    assert!(
+        listed.details_json["sessions"][0]["forwards"].is_null(),
+        "stale forward from a.example must not attach to b.example: {}",
+        listed.details_json
+    );
+    assert_eq!(transport.active_ports("a.example", 22), Vec::<u16>::new());
+    assert!(!transport.is_connected("a.example", 22));
+}

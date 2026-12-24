@@ -146,6 +146,67 @@ async fn calls_to_the_same_host_share_a_lock_and_others_do_not() {
 }
 
 #[tokio::test]
+async fn disconnect_and_unforward_share_host_lock_with_sibling_sessions_only() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (tool, _mock) = mock_tool(tmp.path());
+    for (host, name) in [
+        ("a.example", "one"),
+        ("root@a.example", "two"),
+        ("b.example", "other"),
+    ] {
+        call(
+            &tool,
+            json!({ "op": "connect", "host": host, "name": name }),
+        )
+        .await
+        .expect("connect");
+    }
+
+    let footprint = |args: Value| {
+        tool.invocation_footprint(&args)
+            .expect("footprint")
+            .exclusive_lock_keys
+    };
+
+    let sibling_connect = footprint(json!({
+        "op": "connect",
+        "host": "a.example",
+        "name": "three"
+    }));
+    let sibling_exec = footprint(json!({ "op": "exec", "name": "two", "command": "id" }));
+    let other_host_exec = footprint(json!({ "op": "exec", "name": "other", "command": "id" }));
+
+    for args in [
+        json!({ "op": "disconnect", "name": "one" }),
+        json!({ "op": "unforward", "name": "one" }),
+        json!({ "op": "unforward", "host": "one" }),
+    ] {
+        assert_eq!(
+            tool.invocation_capabilities(&args).expect("capabilities"),
+            Vec::new(),
+            "disconnect/unforward must not require new capabilities for {args}"
+        );
+        let keys = footprint(args.clone());
+        assert!(
+            keys.contains(&"ssh:tcp://a.example:22".to_owned()),
+            "expected host lock for {args}: {keys:?}"
+        );
+        assert!(
+            keys.iter().any(|key| sibling_connect.contains(key)),
+            "must conflict with sibling connect on same host for {args}: {keys:?} vs {sibling_connect:?}"
+        );
+        assert!(
+            keys.iter().any(|key| sibling_exec.contains(key)),
+            "must conflict with sibling exec on same host for {args}: {keys:?} vs {sibling_exec:?}"
+        );
+        assert!(
+            !keys.iter().any(|key| other_host_exec.contains(key)),
+            "must not conflict with unrelated host for {args}: {keys:?} vs {other_host_exec:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn only_listed_hosts_are_contacted_when_the_hosts_are_limited() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let (tool, _mock) = mock_tool(tmp.path());
