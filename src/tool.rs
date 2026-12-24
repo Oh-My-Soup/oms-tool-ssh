@@ -5,25 +5,25 @@
 
 mod config;
 mod exec;
+mod forwards;
 mod input;
+mod lifecycle;
+mod sessions;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    collections::BTreeMap,
     fmt, fs, io,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex},
 };
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ApprovalSeverity, CapabilitySpec, ConflictFootprint, ContentBlock, MountMode, NetworkProtocol,
+    ApprovalSeverity, CapabilitySpec, ConflictFootprint, MountMode, NetworkProtocol,
     RedirectPolicy, ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor,
     ToolInvocation, ToolOutput,
 };
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 
-use self::input::{
-    SshToolInput, collect_requested_forwards, parse_input, validate_opaque_secret_handle,
-};
 pub use self::{
     config::{
         DEFAULT_EXEC_TIMEOUT_MS, DEFAULT_MAX_OUTPUT_BYTES, MAX_EXEC_TIMEOUT_MS,
@@ -31,18 +31,20 @@ pub use self::{
     },
     input::SshOp,
 };
+use self::{
+    input::{SshToolInput, collect_requested_forwards, parse_input, validate_opaque_secret_handle},
+    lifecycle::SessionState,
+};
 use crate::{
     auth::AuthMethod,
     endpoint::{DEFAULT_SSH_PORT, SshEndpoint},
     error::SshError,
-    host_info::SshHostInfo,
     known_hosts::KnownHostsStore,
     security::{
-        SshPortForward, enforce_port_forward_policy, parse_ssh_destination,
-        validate_no_control_chars, validate_session_name, validate_ssh_host, validate_ssh_user,
-        verify_network_connect_capability, verify_secret_use_capability,
+        SshPortForward, parse_ssh_destination, validate_no_control_chars, validate_session_name,
+        validate_ssh_host, validate_ssh_user, verify_network_connect_capability,
+        verify_secret_use_capability,
     },
-    session_info::{SshSessionInfo, describe_session},
     uri::resolve_ssh_uri,
 };
 
@@ -52,51 +54,6 @@ pub const SSH_TOOL_ID: &str = "ssh";
 /// Opaque program handle representing the confined OpenSSH `ssh` client binary.
 pub const OPENSSH_CLIENT_HANDLE: &str = "openssh-client";
 
-#[derive(Clone)]
-struct ActiveSessionRecord {
-    name: String,
-    endpoint: SshEndpoint,
-    auth: AuthMethod,
-    host_info: Option<SshHostInfo>,
-    forwards: Vec<SshPortForward>,
-    verified_fingerprint: String,
-}
-
-impl fmt::Debug for ActiveSessionRecord {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ActiveSessionRecord")
-            .field("name", &self.name)
-            .field("endpoint", &self.endpoint)
-            .field("auth", &self.auth) // AuthMethod::Debug already redacts handles!
-            .field("host_info", &self.host_info)
-            .field("forwards", &self.forwards)
-            .field("verified_fingerprint", &self.verified_fingerprint)
-            .finish()
-    }
-}
-
-impl ActiveSessionRecord {
-    fn add_forwards(&mut self, started: &[SshPortForward]) {
-        for forward in started {
-            if !self.forwards.contains(forward) {
-                self.forwards.push(forward.clone());
-            }
-        }
-    }
-
-    fn to_public_info(&self) -> SshSessionInfo {
-        SshSessionInfo {
-            name: self.name.clone(),
-            address: self.endpoint.format_address(),
-            auth: self.auth.public_kind().to_owned(),
-            host_info: self.host_info.clone(),
-            ad_hoc: true,
-            forwards: self.forwards.clone(),
-            host_key_fingerprint: Some(self.verified_fingerprint.clone()),
-        }
-    }
-}
-
 /// What a call contacts, worked out without I/O.
 struct CallTarget {
     endpoint: SshEndpoint,
@@ -104,111 +61,6 @@ struct CallTarget {
     auth: AuthMethod,
     /// Port forwards that the call opens.
     forwards: Vec<SshPortForward>,
-}
-
-fn host_key(endpoint: &SshEndpoint) -> (String, u16) {
-    (endpoint.host.to_ascii_lowercase(), endpoint.port)
-}
-
-#[derive(Default)]
-struct SessionState {
-    sessions: BTreeMap<String, ActiveSessionRecord>,
-    /// Number of in-flight `connect` calls per `(host_lower, port)` that have not yet committed.
-    connecting_hosts: BTreeMap<(String, u16), usize>,
-    /// Hosts whose last open session closed while a `connect` was in flight, so the connection
-    /// must still be closed if that `connect` fails before committing.
-    pending_close: BTreeSet<(String, u16)>,
-}
-
-impl SessionState {
-    fn decrement_connecting(&mut self, key: &(String, u16)) -> usize {
-        if let Some(count) = self.connecting_hosts.get_mut(key) {
-            *count = count.saturating_sub(1);
-            let remaining = *count;
-            if remaining == 0 {
-                self.connecting_hosts.remove(key);
-            }
-            remaining
-        } else {
-            0
-        }
-    }
-
-    fn commit_connect(&mut self, key: &(String, u16)) {
-        let _ = self.decrement_connecting(key);
-        self.pending_close.remove(key);
-    }
-
-    /// Release an in-flight connect on failure and report whether a deferred close is pending.
-    fn abort_connect(&mut self, key: &(String, u16)) -> bool {
-        let remaining = self.decrement_connecting(key);
-        remaining == 0 && self.pending_close.remove(key)
-    }
-}
-
-/// Tracks an in-flight `connect` so a concurrent `disconnect` on a sibling session does not close
-/// the host connection before the new session record is committed.
-struct HostConnectGuard {
-    state: Arc<Mutex<SessionState>>,
-    key: (String, u16),
-    active: bool,
-}
-
-impl HostConnectGuard {
-    fn acquire(state: &Arc<Mutex<SessionState>>, endpoint: &SshEndpoint) -> Result<Self, SshError> {
-        let key = host_key(endpoint);
-        {
-            #[expect(
-                clippy::expect_used,
-                reason = "the lock is only poisoned if an earlier holder panicked"
-            )]
-            let mut guard = state.lock().expect("sessions mutex not poisoned");
-            let count = guard.connecting_hosts.entry(key.clone()).or_insert(0);
-            *count = count.checked_add(1).ok_or_else(|| {
-                SshError::Transport("too many concurrent SSH connect calls for host".to_owned())
-            })?;
-        }
-        Ok(Self {
-            state: Arc::clone(state),
-            key,
-            active: true,
-        })
-    }
-
-    fn commit_locked(&mut self, state: &mut SessionState) {
-        if !self.active {
-            return;
-        }
-        self.active = false;
-        state.commit_connect(&self.key);
-    }
-
-    /// Release the guard on failure and report whether a deferred close is pending for this host.
-    fn abort_locked(&mut self, state: &mut SessionState) -> bool {
-        if !self.active {
-            return false;
-        }
-        self.active = false;
-        state.abort_connect(&self.key)
-    }
-}
-
-impl Drop for HostConnectGuard {
-    fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        self.active = false;
-        if let Ok(mut state) = self.state.lock() {
-            let _ = state.abort_connect(&self.key);
-        }
-    }
-}
-
-enum UnforwardStep {
-    AlreadyRemoved,
-    DetachedShared,
-    StopOnTransport,
 }
 
 /// Slot 3 Hardened SSH tool (`oms_sdk::Tool`).
@@ -241,14 +93,6 @@ impl SshTool {
 
     pub fn config(&self) -> &SshToolConfig {
         &self.config
-    }
-
-    #[expect(
-        clippy::expect_used,
-        reason = "the lock is only poisoned if an earlier holder panicked"
-    )]
-    fn lock_state(&self) -> MutexGuard<'_, SessionState> {
-        self.state.lock().expect("sessions mutex not poisoned")
     }
 
     /// Snapshot currently open session endpoints for `ssh://` URI resolution.
@@ -467,88 +311,6 @@ impl SshTool {
         Ok((validate_session_name(raw_target)?, None))
     }
 
-    fn open_session(&self, name: &str) -> Result<(SshEndpoint, AuthMethod), SshError> {
-        self.lock_state()
-            .sessions
-            .get(name)
-            .map(|record| (record.endpoint.clone(), record.auth.clone()))
-            .ok_or_else(|| {
-                SshError::NotFound(format!(
-                    "unknown SSH session `{name}`; open it with op=\"connect\" first"
-                ))
-            })
-    }
-
-    /// Close the connection to the host of `endpoint`, unless a session or an in-flight connect
-    /// uses it.
-    async fn close_unused_connection(&self, endpoint: &SshEndpoint) -> Result<(), SshError> {
-        let should_close = {
-            let mut state = self.lock_state();
-            let in_use = state
-                .sessions
-                .values()
-                .any(|session| session.endpoint.is_same_host(endpoint));
-            if in_use {
-                false
-            } else {
-                let key = host_key(endpoint);
-                if state.connecting_hosts.contains_key(&key) {
-                    state.pending_close.insert(key);
-                    false
-                } else {
-                    true
-                }
-            }
-        };
-        if !should_close {
-            return Ok(());
-        }
-        self.config.transport.close_connection(endpoint).await
-    }
-
-    fn is_forward_in_use(&self, endpoint: &SshEndpoint, forward: &SshPortForward) -> bool {
-        self.lock_state().sessions.values().any(|session| {
-            session.endpoint.is_same_host(endpoint) && session.forwards.contains(forward)
-        })
-    }
-
-    /// Start the `requested` forwards that are not `active` yet, and return them. If one fails,
-    /// those that this call started are stopped again unless another session uses them.
-    async fn start_forwards(
-        &self,
-        endpoint: &SshEndpoint,
-        active: &[SshPortForward],
-        requested: &[SshPortForward],
-    ) -> Result<Vec<SshPortForward>, SshError> {
-        let mut started = Vec::new();
-        for forward in requested {
-            if active.contains(forward) || started.contains(forward) {
-                continue;
-            }
-            if let Err(error) = self.config.transport.start_forward(endpoint, forward).await {
-                self.stop_unused_forwards(endpoint, &started).await;
-                return Err(error);
-            }
-            started.push(forward.clone());
-        }
-        Ok(started)
-    }
-
-    /// Stop forwards that no active session on the host lists. One that fails to stop must not
-    /// keep the others open.
-    async fn stop_unused_forwards(&self, endpoint: &SshEndpoint, forwards: &[SshPortForward]) {
-        for forward in forwards {
-            if self.is_forward_in_use(endpoint, forward) {
-                continue;
-            }
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best effort; closing the connection ends every forward"
-            )]
-            let _ = self.config.transport.stop_forward(endpoint, forward).await;
-        }
-    }
-
     /// `None` for operations that contact no host.
     fn call_target(&self, input: &SshToolInput) -> Result<Option<CallTarget>, SshError> {
         let session_name = match input.op {
@@ -575,473 +337,6 @@ impl SshTool {
             auth,
             forwards,
         }))
-    }
-
-    async fn handle_connect(
-        &self,
-        input: &SshToolInput,
-        invocation: &ToolInvocation,
-    ) -> Result<ToolOutput, SshError> {
-        let CallTarget {
-            endpoint,
-            session_name,
-            auth,
-            forwards: initial_forwards,
-        } = self.resolve_connect(input)?;
-
-        // Refuse silently rebinding an active session name to a different remote endpoint!
-        let mut active_forwards = Vec::new();
-        {
-            let state = self.lock_state();
-            if let Some(existing) = state.sessions.get(&session_name) {
-                if existing.endpoint.format_address() != endpoint.format_address() {
-                    return Err(SshError::InvalidArgument(format!(
-                        "session `{session_name}` is already open to `{}`; disconnect it first or pick another name",
-                        existing.endpoint.format_address()
-                    )));
-                }
-                active_forwards.clone_from(&existing.forwards);
-            }
-        }
-
-        // 1. Validate NetworkConnect (+ optional SecretUse) capabilities against resolved (host, port).
-        self.enforce_endpoint_capabilities(&endpoint, &auth, &invocation.granted_capabilities)?;
-
-        // 2. Validate all requested + config port forwards BEFORE network connect.
-        for fwd in &initial_forwards {
-            enforce_port_forward_policy(
-                fwd,
-                self.config.forward_policy,
-                self.config.enforce_network_capabilities,
-                &invocation.granted_capabilities,
-            )?;
-        }
-
-        // 3. Mandatory `known_hosts` SHA-256 fingerprint verification (MITM fail-closed!).
-        let verified_fingerprint = self.verify_endpoint_host_key(&endpoint).await?;
-
-        // 4. Open connection & probe remote OS/shell (`linux/bash`, `windows/bash (compat)`, etc.).
-        let mut connect_guard = HostConnectGuard::acquire(&self.state, &endpoint)?;
-        let compat = input.compat.unwrap_or(true);
-        let host_info = match self
-            .config
-            .transport
-            .open_connection(&endpoint, &auth, compat)
-            .await
-        {
-            Ok(host_info) => host_info,
-            Err(error) => {
-                let needs_close = {
-                    let mut state = self.lock_state();
-                    connect_guard.abort_locked(&mut state)
-                };
-                if needs_close {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort cleanup; the connection error is the one to report"
-                    )]
-                    let _ = self.close_unused_connection(&endpoint).await;
-                }
-                return Err(error);
-            }
-        };
-
-        // 5. Establish initial port forwards.
-        let started = match self
-            .start_forwards(&endpoint, &active_forwards, &initial_forwards)
-            .await
-        {
-            Ok(started) => started,
-            Err(error) => {
-                {
-                    let mut state = self.lock_state();
-                    let _ = connect_guard.abort_locked(&mut state);
-                }
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort cleanup; the error of the forward is the one to report"
-                )]
-                let _ = self.close_unused_connection(&endpoint).await;
-                return Err(error);
-            }
-        };
-
-        let mut record = ActiveSessionRecord {
-            name: session_name.clone(),
-            endpoint,
-            auth,
-            host_info: Some(host_info),
-            forwards: Vec::new(),
-            verified_fingerprint,
-        };
-        let commit_result = {
-            let mut state = self.lock_state();
-            let result = match state.sessions.entry(session_name.clone()) {
-                Entry::Occupied(mut entry) => {
-                    let existing = entry.get();
-                    if existing.endpoint.format_address() == record.endpoint.format_address() {
-                        let existing = entry.get_mut();
-                        // Another call can have changed the forwards of the session in the meantime.
-                        record.forwards = std::mem::take(&mut existing.forwards);
-                        record.add_forwards(&started);
-                        let public_info = record.to_public_info();
-                        *existing = record;
-                        Ok(public_info)
-                    } else {
-                        Err((existing.endpoint.format_address(), record.endpoint))
-                    }
-                }
-                Entry::Vacant(entry) => {
-                    record.add_forwards(&started);
-                    let public_info = record.to_public_info();
-                    entry.insert(record);
-                    Ok(public_info)
-                }
-            };
-            if result.is_ok() {
-                connect_guard.commit_locked(&mut state);
-            } else {
-                let _ = connect_guard.abort_locked(&mut state);
-            }
-            result
-        };
-        let public_info = match commit_result {
-            Ok(public_info) => public_info,
-            Err((existing_address, failed_endpoint)) => {
-                self.stop_unused_forwards(&failed_endpoint, &started).await;
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort cleanup; the session conflict is the error to report"
-                )]
-                let _ = self.close_unused_connection(&failed_endpoint).await;
-                return Err(SshError::InvalidArgument(format!(
-                    "session `{session_name}` is already open to `{existing_address}`; disconnect it first or pick another name"
-                )));
-            }
-        };
-
-        let text = format!(
-            "Connected: {}\nRun commands with op=\"exec\" name=\"{}\"; reference remote paths with ssh://{}/<absolute-path>.",
-            describe_session(&public_info),
-            public_info.name,
-            public_info.name
-        );
-
-        Ok(ToolOutput {
-            content_blocks: vec![ContentBlock::Text { text }],
-            details_json: serde_json::json!({
-                "op": "connect",
-                "sessions": [public_info],
-            }),
-            is_error: false,
-            artifacts: Vec::new(),
-        })
-    }
-
-    async fn handle_disconnect(&self, input: &SshToolInput) -> Result<ToolOutput, SshError> {
-        let raw_name = input.name.as_deref().ok_or_else(|| {
-            SshError::InvalidArgument("disconnect requires `name` (the session to close)".into())
-        })?;
-        let name = validate_session_name(raw_name)?;
-
-        let removed = self.lock_state().sessions.remove(&name);
-
-        let Some(record) = removed else {
-            return Err(SshError::NotFound(format!(
-                "no open SSH session named `{name}`"
-            )));
-        };
-
-        self.stop_unused_forwards(&record.endpoint, &record.forwards)
-            .await;
-        self.close_unused_connection(&record.endpoint).await?;
-
-        let text = format!("Disconnected \"{name}\" and forgot its credentials.");
-        Ok(ToolOutput {
-            content_blocks: vec![ContentBlock::Text { text }],
-            details_json: serde_json::json!({
-                "op": "disconnect",
-                "sessions": [],
-            }),
-            is_error: false,
-            artifacts: Vec::new(),
-        })
-    }
-
-    fn handle_list(&self) -> ToolOutput {
-        let mut sessions: Vec<SshSessionInfo> = {
-            let state = self.lock_state();
-            state
-                .sessions
-                .values()
-                .map(ActiveSessionRecord::to_public_info)
-                .collect()
-        };
-
-        if let Some(cfg) = &self.config.ssh_config {
-            for alias in cfg.concrete_aliases() {
-                if sessions.iter().any(|session| session.name == alias) {
-                    continue;
-                }
-                let resolved = cfg.resolve(&alias);
-                let ep = SshEndpoint {
-                    host: resolved.hostname.unwrap_or_else(|| alias.clone()),
-                    username: resolved.user,
-                    port: resolved.port.unwrap_or(DEFAULT_SSH_PORT),
-                    explicit_port: resolved.port.is_some(),
-                };
-                let auth_str = if resolved.identity_key_handle.is_some() {
-                    "key"
-                } else {
-                    "agent"
-                };
-                sessions.push(SshSessionInfo {
-                    name: alias,
-                    address: ep.format_address(),
-                    auth: auth_str.to_owned(),
-                    host_info: None,
-                    ad_hoc: false,
-                    forwards: resolved.forwards,
-                    host_key_fingerprint: None,
-                });
-            }
-        }
-
-        let text = if sessions.is_empty() {
-            "No SSH sessions or configured hosts. Open one with op=\"connect\".".to_owned()
-        } else {
-            sessions
-                .iter()
-                .map(describe_session)
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-
-        ToolOutput {
-            content_blocks: vec![ContentBlock::Text { text }],
-            details_json: serde_json::json!({
-                "op": "list",
-                "sessions": sessions,
-            }),
-            is_error: false,
-            artifacts: Vec::new(),
-        }
-    }
-
-    async fn handle_forward(
-        &self,
-        input: &SshToolInput,
-        invocation: &ToolInvocation,
-    ) -> Result<ToolOutput, SshError> {
-        let target_raw = input
-            .name
-            .as_deref()
-            .or(input.host.as_deref())
-            .ok_or_else(|| {
-                SshError::InvalidArgument(
-                    "forward requires `name` (or `host`) identifying an open SSH session".into(),
-                )
-            })?;
-        let target_name = validate_session_name(target_raw)?;
-        let requested = collect_requested_forwards(input)?;
-        if requested.is_empty() {
-            return Err(SshError::InvalidArgument(
-                "forward requires `forward` (e.g. `8080:127.0.0.1:80` or `D:1080`) or `local_port`/`remote_port`"
-                    .to_owned(),
-            ));
-        }
-
-        let (endpoint, auth) = self.open_session(&target_name)?;
-        let active_forwards = self
-            .lock_state()
-            .sessions
-            .get(&target_name)
-            .map_or_default(|session| session.forwards.clone());
-
-        self.enforce_endpoint_capabilities(&endpoint, &auth, &invocation.granted_capabilities)?;
-        for fwd in &requested {
-            enforce_port_forward_policy(
-                fwd,
-                self.config.forward_policy,
-                self.config.enforce_network_capabilities,
-                &invocation.granted_capabilities,
-            )?;
-        }
-
-        // Re-verify host-key pinning fail-closed before opening new tunnels.
-        let _ = self.verify_endpoint_host_key(&endpoint).await?;
-
-        let started = self
-            .start_forwards(&endpoint, &active_forwards, &requested)
-            .await?;
-
-        let updated = self
-            .lock_state()
-            .sessions
-            .get_mut(&target_name)
-            .filter(|session| session.endpoint.format_address() == endpoint.format_address())
-            .map(|session| {
-                session.add_forwards(&started);
-                session.to_public_info()
-            });
-        let Some(public_info) = updated else {
-            self.stop_unused_forwards(&endpoint, &started).await;
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort cleanup; the caller has to know that the session is gone"
-            )]
-            let _ = self.close_unused_connection(&endpoint).await;
-            return Err(SshError::NotFound(format!(
-                "SSH session `{target_name}` closed concurrently"
-            )));
-        };
-
-        let specs = requested
-            .iter()
-            .map(|forward| format!("{} {}", forward.flag, forward.spec))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let text = format!(
-            "Forwarded on \"{}\": {}\n{}",
-            public_info.name,
-            specs,
-            describe_session(&public_info)
-        );
-
-        Ok(ToolOutput {
-            content_blocks: vec![ContentBlock::Text { text }],
-            details_json: serde_json::json!({
-                "op": "forward",
-                "sessions": [public_info],
-            }),
-            is_error: false,
-            artifacts: Vec::new(),
-        })
-    }
-
-    async fn handle_unforward(&self, input: &SshToolInput) -> Result<ToolOutput, SshError> {
-        let target_raw = input
-            .name
-            .as_deref()
-            .or(input.host.as_deref())
-            .ok_or_else(|| {
-                SshError::InvalidArgument(
-                    "unforward requires `name` (or `host`) identifying an open SSH session".into(),
-                )
-            })?;
-        let target_name = validate_session_name(target_raw)?;
-        let requested = collect_requested_forwards(input)?;
-
-        let (endpoint, to_stop) = {
-            let state = self.lock_state();
-            let rec = state.sessions.get(&target_name).ok_or_else(|| {
-                SshError::NotFound(format!("unknown SSH session `{target_name}`"))
-            })?;
-            let list = if requested.is_empty() {
-                rec.forwards.clone()
-            } else {
-                rec.forwards
-                    .iter()
-                    .filter(|forward| requested.contains(forward))
-                    .cloned()
-                    .collect()
-            };
-            (rec.endpoint.clone(), list)
-        };
-
-        let mut removed_count: usize = 0;
-        for fwd in &to_stop {
-            let action = {
-                let mut state = self.lock_state();
-                let Some(rec) = state
-                    .sessions
-                    .get(&target_name)
-                    .filter(|rec| rec.endpoint.format_address() == endpoint.format_address())
-                else {
-                    return Err(SshError::NotFound(format!(
-                        "SSH session `{target_name}` closed concurrently"
-                    )));
-                };
-                if rec.forwards.contains(fwd) {
-                    let shared = state.sessions.iter().any(|(name, session)| {
-                        name != &target_name
-                            && session.endpoint.is_same_host(&endpoint)
-                            && session.forwards.contains(fwd)
-                    });
-                    if shared {
-                        if let Some(rec) = state.sessions.get_mut(&target_name) {
-                            rec.forwards.retain(|active| active != fwd);
-                        }
-                        UnforwardStep::DetachedShared
-                    } else {
-                        UnforwardStep::StopOnTransport
-                    }
-                } else {
-                    UnforwardStep::AlreadyRemoved
-                }
-            };
-
-            match action {
-                UnforwardStep::AlreadyRemoved => {}
-                UnforwardStep::DetachedShared => {
-                    removed_count = removed_count.saturating_add(1);
-                }
-                UnforwardStep::StopOnTransport => {
-                    self.config.transport.stop_forward(&endpoint, fwd).await?;
-                    let mut state = self.lock_state();
-                    let Some(rec) = state
-                        .sessions
-                        .get_mut(&target_name)
-                        .filter(|rec| rec.endpoint.format_address() == endpoint.format_address())
-                    else {
-                        return Err(SshError::NotFound(format!(
-                            "SSH session `{target_name}` closed concurrently"
-                        )));
-                    };
-                    let before = rec.forwards.len();
-                    rec.forwards.retain(|active| active != fwd);
-                    if rec.forwards.len() < before {
-                        removed_count = removed_count.saturating_add(1);
-                    }
-                }
-            }
-        }
-
-        let public_info = {
-            let state = self.lock_state();
-            let rec = state
-                .sessions
-                .get(&target_name)
-                .filter(|rec| rec.endpoint.format_address() == endpoint.format_address())
-                .ok_or_else(|| {
-                    SshError::NotFound(format!("SSH session `{target_name}` closed concurrently"))
-                })?;
-            rec.to_public_info()
-        };
-
-        let text = if removed_count > 0 {
-            let suffix = if removed_count == 1 { "" } else { "s" };
-            format!(
-                "Stopped {removed_count} port forward{suffix} on \"{}\".",
-                public_info.name
-            )
-        } else {
-            format!(
-                "No matching active port forwards on \"{}\".",
-                public_info.name
-            )
-        };
-
-        Ok(ToolOutput {
-            content_blocks: vec![ContentBlock::Text { text }],
-            details_json: serde_json::json!({
-                "op": "unforward",
-                "removed": removed_count,
-                "sessions": [public_info],
-            }),
-            is_error: false,
-            artifacts: Vec::new(),
-        })
     }
 }
 

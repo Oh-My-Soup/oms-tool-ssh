@@ -1,0 +1,469 @@
+//! Session registry state, monotonic session instance IDs, and per-host async transport locking.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
+};
+
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+
+use super::SshTool;
+use crate::{
+    auth::AuthMethod, endpoint::SshEndpoint, error::SshError, host_info::SshHostInfo,
+    security::SshPortForward, session_info::SshSessionInfo,
+};
+
+pub(super) type HostKey = (String, u16);
+
+pub(super) fn host_key(endpoint: &SshEndpoint) -> HostKey {
+    (endpoint.host.to_ascii_lowercase(), endpoint.port)
+}
+
+/// Monotonic per-tool identifier for a live session instance, preventing ABA mismatches when a
+/// session name is disconnected and reconnected to the same endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct SessionInstanceId(u64);
+
+#[derive(Clone)]
+pub(super) struct ActiveSessionRecord {
+    pub(super) instance_id: SessionInstanceId,
+    pub(super) name: String,
+    pub(super) endpoint: SshEndpoint,
+    pub(super) auth: AuthMethod,
+    pub(super) host_info: Option<SshHostInfo>,
+    pub(super) forwards: Vec<SshPortForward>,
+    pub(super) verified_fingerprint: String,
+}
+
+impl fmt::Debug for ActiveSessionRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActiveSessionRecord")
+            .field("instance_id", &self.instance_id)
+            .field("name", &self.name)
+            .field("endpoint", &self.endpoint)
+            .field("auth", &self.auth) // AuthMethod::Debug already redacts handles!
+            .field("host_info", &self.host_info)
+            .field("forwards", &self.forwards)
+            .field("verified_fingerprint", &self.verified_fingerprint)
+            .finish()
+    }
+}
+
+impl ActiveSessionRecord {
+    pub(super) fn add_forwards(&mut self, started: &[SshPortForward]) {
+        for forward in started {
+            if !self.forwards.contains(forward) {
+                self.forwards.push(forward.clone());
+            }
+        }
+    }
+
+    pub(super) fn to_public_info(&self) -> SshSessionInfo {
+        SshSessionInfo {
+            name: self.name.clone(),
+            address: self.endpoint.format_address(),
+            auth: self.auth.public_kind().to_owned(),
+            host_info: self.host_info.clone(),
+            ad_hoc: true,
+            forwards: self.forwards.clone(),
+            host_key_fingerprint: Some(self.verified_fingerprint.clone()),
+        }
+    }
+}
+
+pub(super) struct PendingHostCleanup {
+    endpoint: SshEndpoint,
+    forwards: Vec<SshPortForward>,
+    close_if_unused: bool,
+}
+
+impl PendingHostCleanup {
+    fn new(endpoint: SshEndpoint) -> Self {
+        Self {
+            endpoint,
+            forwards: Vec::new(),
+            close_if_unused: false,
+        }
+    }
+
+    fn merge(&mut self, forwards: &[SshPortForward], close_if_unused: bool) {
+        for forward in forwards {
+            if !self.forwards.contains(forward) {
+                self.forwards.push(forward.clone());
+            }
+        }
+        self.close_if_unused |= close_if_unused;
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SessionState {
+    last_instance_id: u64,
+    pub(super) sessions: BTreeMap<String, ActiveSessionRecord>,
+    /// Weak references to active per-host async locks so idle entries are pruned automatically.
+    host_locks: BTreeMap<HostKey, Weak<AsyncMutex<()>>>,
+    /// Hosts for which `open_connection` has been initiated and `close_connection` has not yet
+    /// succeeded.
+    pub(super) connected_hosts: BTreeSet<HostKey>,
+    /// Deferred host teardown queued by a `disconnect` (or a cancelled `connect`/`forward`) so
+    /// the current or next host-lock holder finishes cleanup even if the caller is dropped.
+    pending_cleanup: BTreeMap<HostKey, PendingHostCleanup>,
+}
+
+impl SessionState {
+    pub(super) fn next_instance_id(&mut self) -> Result<SessionInstanceId, SshError> {
+        let next = self.last_instance_id.checked_add(1).ok_or_else(|| {
+            SshError::Transport("SSH session instance ID space exhausted".to_owned())
+        })?;
+        self.last_instance_id = next;
+        Ok(SessionInstanceId(next))
+    }
+
+    pub(super) fn queue_cleanup(
+        &mut self,
+        endpoint: &SshEndpoint,
+        forwards: &[SshPortForward],
+        close_if_unused: bool,
+    ) {
+        if forwards.is_empty() && !close_if_unused {
+            return;
+        }
+        let key = host_key(endpoint);
+        let entry = self
+            .pending_cleanup
+            .entry(key)
+            .or_insert_with(|| PendingHostCleanup::new(endpoint.clone()));
+        entry.merge(forwards, close_if_unused);
+    }
+}
+
+fn lock_session_state(state: &Mutex<SessionState>) -> MutexGuard<'_, SessionState> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct HostLockCleanup {
+    state: Arc<Mutex<SessionState>>,
+    key: HostKey,
+}
+
+impl Drop for HostLockCleanup {
+    fn drop(&mut self) {
+        let mut state = lock_session_state(&self.state);
+        if state
+            .host_locks
+            .get(&self.key)
+            .is_some_and(|weak| weak.strong_count() == 0)
+        {
+            state.host_locks.remove(&self.key);
+        }
+    }
+}
+
+/// Serializes transport lifecycle transitions (`open_connection`, `start_forward`, `stop_forward`,
+/// `close_connection`) for a single `(host, port)` and prunes the map entry once unused.
+pub(super) struct HostLockGuard {
+    // Field order matters: releasing `_mutex_guard` drops the `Arc` before `_cleanup` checks
+    // `Weak::strong_count() == 0`.
+    _mutex_guard: OwnedMutexGuard<()>,
+    _cleanup: HostLockCleanup,
+}
+
+/// RAII guard that queues teardown into [`SessionState::pending_cleanup`] if an in-flight
+/// `connect` or `forward` future is dropped before committing or finishing async rollback.
+pub(super) struct PendingCleanupGuard {
+    state: Arc<Mutex<SessionState>>,
+    endpoint: SshEndpoint,
+    started_forwards: Vec<SshPortForward>,
+    close_if_unused: bool,
+    active: bool,
+}
+
+impl PendingCleanupGuard {
+    pub(super) fn new(
+        state: &Arc<Mutex<SessionState>>,
+        endpoint: &SshEndpoint,
+        close_if_unused: bool,
+    ) -> Self {
+        Self {
+            state: Arc::clone(state),
+            endpoint: endpoint.clone(),
+            started_forwards: Vec::new(),
+            close_if_unused,
+            active: true,
+        }
+    }
+
+    pub(super) fn started_forwards(&self) -> &[SshPortForward] {
+        &self.started_forwards
+    }
+
+    pub(super) fn push_forward(&mut self, forward: SshPortForward) {
+        self.started_forwards.push(forward);
+    }
+
+    pub(super) fn defuse(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for PendingCleanupGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let mut state = lock_session_state(&self.state);
+        state.queue_cleanup(&self.endpoint, &self.started_forwards, self.close_if_unused);
+    }
+}
+
+impl SshTool {
+    pub(super) fn lock_state(&self) -> MutexGuard<'_, SessionState> {
+        lock_session_state(&self.state)
+    }
+
+    pub(super) async fn lock_host(&self, endpoint: &SshEndpoint) -> HostLockGuard {
+        let key = host_key(endpoint);
+        // Declare `cleanup` before `mutex` so dropping a cancelled `lock_owned` future releases
+        // the strong `Arc` before `cleanup` checks `Weak::strong_count() == 0`.
+        let cleanup = HostLockCleanup {
+            state: Arc::clone(&self.state),
+            key: key.clone(),
+        };
+        let mutex = {
+            let mut state = self.lock_state();
+            if let Some(existing) = state.host_locks.get(&key).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let fresh = Arc::new(AsyncMutex::new(()));
+                state.host_locks.insert(key, Arc::downgrade(&fresh));
+                fresh
+            }
+        };
+        let mutex_guard = mutex.lock_owned().await;
+        HostLockGuard {
+            _mutex_guard: mutex_guard,
+            _cleanup: cleanup,
+        }
+    }
+
+    pub(super) fn open_session(&self, name: &str) -> Result<(SshEndpoint, AuthMethod), SshError> {
+        self.open_session_instance(name)
+            .map(|(_, endpoint, auth)| (endpoint, auth))
+    }
+
+    pub(super) fn open_session_instance(
+        &self,
+        name: &str,
+    ) -> Result<(SessionInstanceId, SshEndpoint, AuthMethod), SshError> {
+        self.lock_state()
+            .sessions
+            .get(name)
+            .map(|record| {
+                (
+                    record.instance_id,
+                    record.endpoint.clone(),
+                    record.auth.clone(),
+                )
+            })
+            .ok_or_else(|| {
+                SshError::NotFound(format!(
+                    "unknown SSH session `{name}`; open it with op=\"connect\" first"
+                ))
+            })
+    }
+
+    pub(super) fn is_forward_in_use(
+        &self,
+        endpoint: &SshEndpoint,
+        forward: &SshPortForward,
+    ) -> bool {
+        self.lock_state().sessions.values().any(|session| {
+            session.endpoint.is_same_host(endpoint) && session.forwards.contains(forward)
+        })
+    }
+
+    /// Close the connection to the host of `endpoint` while holding its host lock, unless a
+    /// committed session uses it or it is already closed.
+    pub(super) async fn close_unused_connection_locked(
+        &self,
+        _host_guard: &HostLockGuard,
+        endpoint: &SshEndpoint,
+    ) -> Result<(), SshError> {
+        let key = host_key(endpoint);
+        let should_close = {
+            let state = self.lock_state();
+            let in_use = state
+                .sessions
+                .values()
+                .any(|session| session.endpoint.is_same_host(endpoint));
+            !in_use && state.connected_hosts.contains(&key)
+        };
+        if !should_close {
+            return Ok(());
+        }
+        self.config.transport.close_connection(endpoint).await?;
+        self.lock_state().connected_hosts.remove(&key);
+        Ok(())
+    }
+
+    /// Start the `requested` forwards that are not `active` yet, recording each started forward
+    /// in `cleanup` so cancellation or error leaves no orphaned tunnel.
+    pub(super) async fn start_forwards_locked(
+        &self,
+        host_guard: &HostLockGuard,
+        endpoint: &SshEndpoint,
+        active: &[SshPortForward],
+        requested: &[SshPortForward],
+        cleanup: &mut PendingCleanupGuard,
+    ) -> Result<(), SshError> {
+        for forward in requested {
+            if active.contains(forward) || cleanup.started_forwards().contains(forward) {
+                continue;
+            }
+            if let Err(error) = self.config.transport.start_forward(endpoint, forward).await {
+                self.stop_unused_forwards_locked(host_guard, endpoint, cleanup.started_forwards())
+                    .await;
+                return Err(error);
+            }
+            cleanup.push_forward(forward.clone());
+        }
+        Ok(())
+    }
+
+    /// Stop forwards that no active session on the host lists, while holding its host lock. One
+    /// that fails to stop must not keep the others open.
+    pub(super) async fn stop_unused_forwards_locked(
+        &self,
+        _host_guard: &HostLockGuard,
+        endpoint: &SshEndpoint,
+        forwards: &[SshPortForward],
+    ) {
+        if forwards.is_empty()
+            || !self
+                .lock_state()
+                .connected_hosts
+                .contains(&host_key(endpoint))
+        {
+            return;
+        }
+        for forward in forwards {
+            if self.is_forward_in_use(endpoint, forward) {
+                continue;
+            }
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best effort; closing the connection ends every forward"
+            )]
+            let _ = self.config.transport.stop_forward(endpoint, forward).await;
+        }
+    }
+
+    /// Drain queued host cleanup work while holding the host lock, propagating a close error so
+    /// a `disconnect` caller observes transport teardown failures.
+    pub(super) async fn drain_pending_cleanup(
+        &self,
+        host_guard: &HostLockGuard,
+        endpoint: &SshEndpoint,
+    ) -> Result<(), SshError> {
+        let key = host_key(endpoint);
+        loop {
+            let pending = self.lock_state().pending_cleanup.remove(&key);
+            let Some(pending) = pending else {
+                break;
+            };
+            self.stop_unused_forwards_locked(host_guard, &pending.endpoint, &pending.forwards)
+                .await;
+            if pending.close_if_unused {
+                if let Err(error) = self
+                    .close_unused_connection_locked(host_guard, &pending.endpoint)
+                    .await
+                {
+                    self.lock_state()
+                        .queue_cleanup(&pending.endpoint, &[], true);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Best-effort variant of [`Self::drain_pending_cleanup`] for callers whose primary result
+    /// must not be replaced by a sibling disconnect's close error.
+    pub(super) async fn drain_pending_cleanup_best_effort(
+        &self,
+        host_guard: &HostLockGuard,
+        endpoint: &SshEndpoint,
+    ) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup; if close_connection fails, close_if_unused is re-queued for the waiting disconnect"
+        )]
+        let _ = self.drain_pending_cleanup(host_guard, endpoint).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        future::Future,
+        task::{Context, Waker},
+    };
+
+    use super::*;
+    use crate::SshToolConfig;
+
+    #[test]
+    fn session_instance_ids_increment_monotonically_and_fail_closed_on_overflow() {
+        let mut state = SessionState::default();
+        assert_eq!(
+            state.next_instance_id().expect("first"),
+            SessionInstanceId(1)
+        );
+        assert_eq!(
+            state.next_instance_id().expect("second"),
+            SessionInstanceId(2)
+        );
+
+        state.last_instance_id = u64::MAX;
+        let err = state
+            .next_instance_id()
+            .expect_err("must fail closed on overflow");
+        assert!(matches!(err, SshError::Transport(_)), "{err:?}");
+        assert_eq!(state.last_instance_id, u64::MAX);
+    }
+
+    #[tokio::test]
+    async fn host_locks_are_cleaned_up_after_release_and_cancelled_wait() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let tool = SshTool::new(SshToolConfig::new(tmp.path()));
+        let endpoint = SshEndpoint {
+            host: "h.example".to_owned(),
+            username: None,
+            port: 22,
+            explicit_port: false,
+        };
+
+        let first = tool.lock_host(&endpoint).await;
+        assert_eq!(tool.lock_state().host_locks.len(), 1);
+
+        // Queue a second waiter and drop its future before the first lock is released.
+        {
+            let waiter = tool.lock_host(&endpoint);
+            tokio::pin!(waiter);
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(
+                waiter.as_mut().poll(&mut cx).is_pending(),
+                "second lock_host must wait while first guard is held"
+            );
+        }
+        assert_eq!(tool.lock_state().host_locks.len(), 1);
+
+        drop(first);
+        assert!(
+            tool.lock_state().host_locks.is_empty(),
+            "idle host lock entry must be pruned once all holders and waiters drop"
+        );
+    }
+}
