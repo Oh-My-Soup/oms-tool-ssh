@@ -1795,6 +1795,7 @@ async fn every_open_port_forward_belongs_to_a_session() {
 struct CoordinatedHooks {
     connected_hosts: std::collections::BTreeSet<(String, u16)>,
     close_calls: Vec<(String, u16)>,
+    close_attempts: Vec<(String, u16)>,
     open_barrier: Option<Arc<tokio::sync::Barrier>>,
     pause_fetch_host_key: Option<(String, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     pause_open_host: Option<(String, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
@@ -1805,6 +1806,7 @@ struct CoordinatedHooks {
         Option<(u16, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     pause_before_close_host: Option<(String, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     fail_open_host: Option<String>,
+    fail_close_host: Option<String>,
     fail_start_forward_port: Option<u16>,
     fail_stop_forward_port: Option<u16>,
 }
@@ -1849,6 +1851,17 @@ impl CoordinatedMockTransport {
             .lock()
             .expect("hooks lock")
             .close_calls
+            .iter()
+            .filter(|entry| **entry == target)
+            .count()
+    }
+
+    fn close_attempt_count(&self, host: &str, port: u16) -> usize {
+        let target = (host.to_ascii_lowercase(), port);
+        self.hooks
+            .lock()
+            .expect("hooks lock")
+            .close_attempts
             .iter()
             .filter(|entry| **entry == target)
             .count()
@@ -2023,9 +2036,11 @@ impl SshTransport for CoordinatedMockTransport {
     }
 
     async fn close_connection(&self, endpoint: &SshEndpoint) -> Result<(), SshError> {
-        let pause = {
+        let key = (endpoint.host.to_ascii_lowercase(), endpoint.port);
+        let (pause, fail_host) = {
             let mut hooks = self.hooks.lock().expect("hooks lock");
-            if hooks
+            hooks.close_attempts.push(key.clone());
+            let pause = if hooks
                 .pause_before_close_host
                 .as_ref()
                 .is_some_and(|(host, _, _)| host.eq_ignore_ascii_case(&endpoint.host))
@@ -2036,14 +2051,24 @@ impl SshTransport for CoordinatedMockTransport {
                     .map(|(_, arrived, release)| (arrived, release))
             } else {
                 None
-            }
+            };
+            let fail = hooks
+                .fail_close_host
+                .as_deref()
+                .is_some_and(|host| host.eq_ignore_ascii_case(&endpoint.host));
+            (pause, fail)
         };
         if let Some((arrived, release)) = pause {
             arrived.notify_one();
             release.notified().await;
         }
+        if fail_host {
+            return Err(SshError::Transport(format!(
+                "simulated close_connection failure for `{}`",
+                endpoint.host
+            )));
+        }
         self.inner.close_connection(endpoint).await?;
-        let key = (endpoint.host.to_ascii_lowercase(), endpoint.port);
         let mut hooks = self.hooks.lock().expect("hooks lock");
         hooks.connected_hosts.remove(&key);
         hooks.close_calls.push(key);
@@ -3293,4 +3318,734 @@ async fn cancelled_connect_does_not_prevent_concurrent_disconnect_from_closing_h
     assert_eq!(transport.close_count("h.example", 22), 1);
     assert_eq!(transport.active_ports("h.example", 22), Vec::<u16>::new());
     assert!(tool.open_session_endpoints().is_empty());
+}
+
+#[tokio::test]
+async fn cancelled_sibling_mid_drain_stop_forward_requeues_cleanup_for_waiting_disconnect() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (tool, transport, caps) = coordinated_tool(tmp.path(), &[("h.example", 0x6d)]);
+
+    tool.execute(
+        make_invocation_with_caps(
+            800,
+            serde_json::json!({
+                "op": "connect",
+                "host": "h.example",
+                "name": "one",
+                "forward": ["D:1081", "D:1082"]
+            }),
+            caps.clone(),
+        ),
+        make_ctx(800),
+    )
+    .await
+    .expect("connect one");
+
+    // Hold the host lock with a sibling connect that fails `open_connection` and then enters
+    // `drain_pending_cleanup_best_effort`, where we pause and abort it mid-`stop_forward`.
+    let open_arrived = Arc::new(tokio::sync::Notify::new());
+    let open_release = Arc::new(tokio::sync::Notify::new());
+    let drain_arrived = Arc::new(tokio::sync::Notify::new());
+    let drain_release = Arc::new(tokio::sync::Notify::new());
+    {
+        let mut hooks = transport.hooks.lock().expect("hooks lock");
+        hooks.pause_open_host = Some((
+            "h.example".to_owned(),
+            Arc::clone(&open_arrived),
+            Arc::clone(&open_release),
+        ));
+        hooks.fail_open_host = Some("h.example".to_owned());
+        hooks.pause_before_stop_forward_port =
+            Some((1081, Arc::clone(&drain_arrived), Arc::clone(&drain_release)));
+    }
+
+    let tool_two = tool.clone();
+    let caps_two = caps.clone();
+    let connect_two = tokio::spawn(async move {
+        tool_two
+            .execute(
+                make_invocation_with_caps(
+                    801,
+                    serde_json::json!({
+                        "op": "connect",
+                        "host": "h.example",
+                        "name": "two"
+                    }),
+                    caps_two,
+                ),
+                make_ctx(801),
+            )
+            .await
+    });
+
+    open_arrived.notified().await;
+
+    let tool_disc = tool.clone();
+    let caps_disc = caps.clone();
+    let disconnect_one = tokio::spawn(async move {
+        tool_disc
+            .execute(
+                make_invocation_with_caps(
+                    802,
+                    serde_json::json!({ "op": "disconnect", "name": "one" }),
+                    caps_disc,
+                ),
+                make_ctx(802),
+            )
+            .await
+    });
+    wait_for_condition(
+        || !tool.open_session_endpoints().contains_key("one"),
+        "one removed and queued pending cleanup while sibling connect holds host lock",
+    )
+    .await;
+
+    // Let sibling connect fail open_connection and start draining one's pending cleanup.
+    open_release.notify_one();
+    drain_arrived.notified().await;
+
+    // Cancel the sibling while it is mid-drain on stop_forward(1081).
+    connect_two.abort();
+    assert!(
+        connect_two
+            .await
+            .expect_err("aborted sibling connect must return JoinError")
+            .is_cancelled()
+    );
+
+    // Waiting non-cancelled disconnect must inherit the re-queued forwards and close the host.
+    disconnect_one
+        .await
+        .expect("join disconnect one")
+        .expect("disconnect one must complete teardown after cancelled sibling mid-drain");
+
+    assert!(
+        !transport.is_connected("h.example", 22),
+        "host connection must be closed when waiting disconnect finishes re-queued drain"
+    );
+    assert_eq!(transport.close_count("h.example", 22), 1);
+    assert_eq!(transport.active_ports("h.example", 22), Vec::<u16>::new());
+    assert!(tool.open_session_endpoints().is_empty());
+}
+
+#[tokio::test]
+async fn cancelled_drain_mid_close_requeues_host_close_for_next_lock_holder() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (tool, transport, caps) = coordinated_tool(tmp.path(), &[("h.example", 0x6e)]);
+
+    // Part 1: sibling connect is cancelled while awaiting close_connection inside
+    // `drain_pending_cleanup_best_effort`, and the waiting non-cancelled disconnect closes it.
+    tool.execute(
+        make_invocation_with_caps(
+            810,
+            serde_json::json!({
+                "op": "connect",
+                "host": "h.example",
+                "name": "one",
+                "forward": "D:1081"
+            }),
+            caps.clone(),
+        ),
+        make_ctx(810),
+    )
+    .await
+    .expect("connect one");
+
+    let open_arrived = Arc::new(tokio::sync::Notify::new());
+    let open_release = Arc::new(tokio::sync::Notify::new());
+    let close_arrived = Arc::new(tokio::sync::Notify::new());
+    let close_release = Arc::new(tokio::sync::Notify::new());
+    {
+        let mut hooks = transport.hooks.lock().expect("hooks lock");
+        hooks.pause_open_host = Some((
+            "h.example".to_owned(),
+            Arc::clone(&open_arrived),
+            Arc::clone(&open_release),
+        ));
+        hooks.fail_open_host = Some("h.example".to_owned());
+        hooks.pause_before_close_host = Some((
+            "h.example".to_owned(),
+            Arc::clone(&close_arrived),
+            Arc::clone(&close_release),
+        ));
+    }
+
+    let tool_two = tool.clone();
+    let caps_two = caps.clone();
+    let connect_two = tokio::spawn(async move {
+        tool_two
+            .execute(
+                make_invocation_with_caps(
+                    811,
+                    serde_json::json!({
+                        "op": "connect",
+                        "host": "h.example",
+                        "name": "two"
+                    }),
+                    caps_two,
+                ),
+                make_ctx(811),
+            )
+            .await
+    });
+    open_arrived.notified().await;
+
+    let tool_disc = tool.clone();
+    let caps_disc = caps.clone();
+    let disconnect_one = tokio::spawn(async move {
+        tool_disc
+            .execute(
+                make_invocation_with_caps(
+                    812,
+                    serde_json::json!({ "op": "disconnect", "name": "one" }),
+                    caps_disc,
+                ),
+                make_ctx(812),
+            )
+            .await
+    });
+    wait_for_condition(
+        || !tool.open_session_endpoints().contains_key("one"),
+        "one removed before sibling enters close_connection",
+    )
+    .await;
+
+    open_release.notify_one();
+    close_arrived.notified().await;
+
+    connect_two.abort();
+    assert!(
+        connect_two
+            .await
+            .expect_err("aborted sibling connect must return JoinError")
+            .is_cancelled()
+    );
+
+    disconnect_one
+        .await
+        .expect("join disconnect one")
+        .expect("waiting disconnect must close host after sibling was cancelled mid-close");
+
+    assert!(!transport.is_connected("h.example", 22));
+    assert_eq!(transport.close_count("h.example", 22), 1);
+    assert_eq!(transport.active_ports("h.example", 22), Vec::<u16>::new());
+
+    // Part 2: disconnect itself is cancelled mid-drain; a subsequent host-lock holder must finish
+    // stopping its forwards and closing the connection.
+    {
+        let mut hooks = transport.hooks.lock().expect("hooks lock");
+        hooks.pause_open_host = None;
+        hooks.fail_open_host = None;
+    }
+    tool.execute(
+        make_invocation_with_caps(
+            813,
+            serde_json::json!({
+                "op": "connect",
+                "host": "h.example",
+                "name": "three",
+                "forward": "D:1083"
+            }),
+            caps.clone(),
+        ),
+        make_ctx(813),
+    )
+    .await
+    .expect("connect three");
+
+    let disc_arrived = Arc::new(tokio::sync::Notify::new());
+    let disc_release = Arc::new(tokio::sync::Notify::new());
+    transport
+        .hooks
+        .lock()
+        .expect("hooks lock")
+        .pause_before_stop_forward_port =
+        Some((1083, Arc::clone(&disc_arrived), Arc::clone(&disc_release)));
+
+    let tool_disc_three = tool.clone();
+    let caps_disc_three = caps.clone();
+    let disconnect_three = tokio::spawn(async move {
+        tool_disc_three
+            .execute(
+                make_invocation_with_caps(
+                    814,
+                    serde_json::json!({ "op": "disconnect", "name": "three" }),
+                    caps_disc_three,
+                ),
+                make_ctx(814),
+            )
+            .await
+    });
+    disc_arrived.notified().await;
+
+    disconnect_three.abort();
+    assert!(
+        disconnect_three
+            .await
+            .expect_err("aborted disconnect must return JoinError")
+            .is_cancelled()
+    );
+    assert!(transport.is_connected("h.example", 22));
+    assert_eq!(transport.active_ports("h.example", 22), [1083]);
+
+    // Trigger next host-lock holder via a connect that fails open_connection after pre-op drain.
+    transport.hooks.lock().expect("hooks lock").fail_open_host = Some("h.example".to_owned());
+    tool.execute(
+        make_invocation_with_caps(
+            815,
+            serde_json::json!({
+                "op": "connect",
+                "host": "h.example",
+                "name": "four"
+            }),
+            caps,
+        ),
+        make_ctx(815),
+    )
+    .await
+    .expect_err("simulated open_connection failure must fail");
+
+    assert!(
+        !transport.is_connected("h.example", 22),
+        "next host-lock holder must finish closing host after cancelled disconnect"
+    );
+    assert_eq!(transport.close_count("h.example", 22), 2);
+    assert_eq!(transport.active_ports("h.example", 22), Vec::<u16>::new());
+    assert!(tool.open_session_endpoints().is_empty());
+}
+
+#[tokio::test]
+async fn cancelled_connect_and_forward_during_start_forward_clean_up_orphaned_tunnels_while_sibling_stays_open()
+ {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (tool, transport, caps) = coordinated_tool(tmp.path(), &[("h.example", 0x6f)]);
+
+    tool.execute(
+        make_invocation_with_caps(
+            820,
+            serde_json::json!({
+                "op": "connect",
+                "host": "h.example",
+                "name": "one",
+                "forward": "D:1081"
+            }),
+            caps.clone(),
+        ),
+        make_ctx(820),
+    )
+    .await
+    .expect("connect one");
+
+    // 1. Cancel a sibling `connect` while awaiting `start_forward(1082)` after the transport has
+    //    already bound D:1082, while session "one" stays open.
+    let arrived_connect = Arc::new(tokio::sync::Notify::new());
+    let release_connect = Arc::new(tokio::sync::Notify::new());
+    transport
+        .hooks
+        .lock()
+        .expect("hooks lock")
+        .pause_after_forward_port = Some((
+        1082,
+        Arc::clone(&arrived_connect),
+        Arc::clone(&release_connect),
+    ));
+
+    let tool_two = tool.clone();
+    let caps_two = caps.clone();
+    let connect_two = tokio::spawn(async move {
+        tool_two
+            .execute(
+                make_invocation_with_caps(
+                    821,
+                    serde_json::json!({
+                        "op": "connect",
+                        "host": "h.example",
+                        "name": "two",
+                        "forward": "D:1082"
+                    }),
+                    caps_two,
+                ),
+                make_ctx(821),
+            )
+            .await
+    });
+
+    arrived_connect.notified().await;
+    assert_eq!(transport.active_ports("h.example", 22), [1081, 1082]);
+
+    connect_two.abort();
+    assert!(
+        connect_two
+            .await
+            .expect_err("aborted connect must return JoinError")
+            .is_cancelled()
+    );
+
+    // Drain pending cleanup via an unrelated host-lock op while "one" stays open.
+    tool.execute(
+        make_invocation_with_caps(
+            822,
+            serde_json::json!({
+                "op": "unforward",
+                "name": "one",
+                "forward": "D:1099"
+            }),
+            caps.clone(),
+        ),
+        make_ctx(822),
+    )
+    .await
+    .expect("unforward drain after cancelled connect");
+
+    assert!(transport.is_connected("h.example", 22));
+    assert_eq!(transport.close_count("h.example", 22), 0);
+    assert_eq!(
+        transport.active_ports("h.example", 22),
+        [1081],
+        "orphaned D:1082 from cancelled connect must be stopped while sibling one remains open"
+    );
+
+    // 2. Cancel `forward` on "one" (where `close_if_unused` is false) mid-`start_forward(1084)`.
+    let arrived_fwd = Arc::new(tokio::sync::Notify::new());
+    let release_fwd = Arc::new(tokio::sync::Notify::new());
+    transport
+        .hooks
+        .lock()
+        .expect("hooks lock")
+        .pause_after_forward_port =
+        Some((1084, Arc::clone(&arrived_fwd), Arc::clone(&release_fwd)));
+
+    let tool_fwd = tool.clone();
+    let caps_fwd = caps.clone();
+    let forward_one = tokio::spawn(async move {
+        tool_fwd
+            .execute(
+                make_invocation_with_caps(
+                    823,
+                    serde_json::json!({
+                        "op": "forward",
+                        "name": "one",
+                        "forward": "D:1084"
+                    }),
+                    caps_fwd,
+                ),
+                make_ctx(823),
+            )
+            .await
+    });
+
+    arrived_fwd.notified().await;
+    assert_eq!(transport.active_ports("h.example", 22), [1081, 1084]);
+
+    forward_one.abort();
+    assert!(
+        forward_one
+            .await
+            .expect_err("aborted forward must return JoinError")
+            .is_cancelled()
+    );
+
+    tool.execute(
+        make_invocation_with_caps(
+            824,
+            serde_json::json!({
+                "op": "unforward",
+                "name": "one",
+                "forward": "D:1099"
+            }),
+            caps.clone(),
+        ),
+        make_ctx(824),
+    )
+    .await
+    .expect("unforward drain after cancelled forward");
+
+    assert!(transport.is_connected("h.example", 22));
+    assert_eq!(transport.close_count("h.example", 22), 0);
+    assert_eq!(
+        transport.active_ports("h.example", 22),
+        [1081],
+        "orphaned D:1084 from cancelled forward must be stopped while session one stays open"
+    );
+
+    // 3. Cancelling a sibling connect mid-`start_forward` for a shared forward (D:1081) must NOT
+    //    stop D:1081 because session "one" still owns it.
+    let arrived_shared = Arc::new(tokio::sync::Notify::new());
+    let release_shared = Arc::new(tokio::sync::Notify::new());
+    transport
+        .hooks
+        .lock()
+        .expect("hooks lock")
+        .pause_after_forward_port = Some((
+        1081,
+        Arc::clone(&arrived_shared),
+        Arc::clone(&release_shared),
+    ));
+
+    let tool_three = tool.clone();
+    let caps_three = caps.clone();
+    let connect_three = tokio::spawn(async move {
+        tool_three
+            .execute(
+                make_invocation_with_caps(
+                    825,
+                    serde_json::json!({
+                        "op": "connect",
+                        "host": "h.example",
+                        "name": "three",
+                        "forward": "D:1081"
+                    }),
+                    caps_three,
+                ),
+                make_ctx(825),
+            )
+            .await
+    });
+
+    arrived_shared.notified().await;
+    connect_three.abort();
+    assert!(
+        connect_three
+            .await
+            .expect_err("aborted shared-forward connect must return JoinError")
+            .is_cancelled()
+    );
+
+    tool.execute(
+        make_invocation_with_caps(
+            826,
+            serde_json::json!({
+                "op": "unforward",
+                "name": "one",
+                "forward": "D:1099"
+            }),
+            caps.clone(),
+        ),
+        make_ctx(826),
+    )
+    .await
+    .expect("unforward drain after cancelled shared-forward connect");
+
+    assert!(transport.is_connected("h.example", 22));
+    assert_eq!(transport.close_count("h.example", 22), 0);
+    assert_eq!(
+        transport.active_ports("h.example", 22),
+        [1081],
+        "in-use forward D:1081 owned by sibling one must survive cancelled connect cleanup"
+    );
+
+    let listed = tool
+        .execute(
+            make_invocation_with_caps(827, serde_json::json!({ "op": "list" }), caps),
+            make_ctx(827),
+        )
+        .await
+        .expect("list");
+    assert_eq!(
+        listed.details_json["sessions"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(listed.details_json["sessions"][0]["name"], "one");
+    let listed_ports: Vec<u64> = listed.details_json["sessions"][0]["forwards"]
+        .as_array()
+        .expect("forwards array")
+        .iter()
+        .map(|fwd| fwd["listenPort"].as_u64().expect("listenPort"))
+        .collect();
+    assert_eq!(listed_ports, [1081]);
+}
+
+#[tokio::test]
+async fn failed_connect_rollback_close_error_requeues_host_close_for_next_lock_holder() {
+    // Part 1: `start_forwards_locked` failure + transient `close_connection` failure.
+    let tmp_first = tempfile::tempdir().expect("tempdir");
+    let (tool_first, transport_first, caps_first) =
+        coordinated_tool(tmp_first.path(), &[("h.example", 0x70)]);
+    {
+        let mut hooks = transport_first.hooks.lock().expect("hooks lock");
+        hooks.fail_start_forward_port = Some(9999);
+        hooks.fail_close_host = Some("h.example".to_owned());
+    }
+
+    tool_first
+        .execute(
+            make_invocation_with_caps(
+                830,
+                serde_json::json!({
+                    "op": "connect",
+                    "host": "h.example",
+                    "name": "one",
+                    "forward": ["D:1081", "D:9999"]
+                }),
+                caps_first.clone(),
+            ),
+            make_ctx(830),
+        )
+        .await
+        .expect_err("port 9999 failure must fail connect");
+
+    assert!(tool_first.open_session_endpoints().is_empty());
+    assert_eq!(
+        transport_first.active_ports("h.example", 22),
+        Vec::<u16>::new(),
+        "started D:1081 must be stopped even when close_connection fails"
+    );
+    assert!(transport_first.is_connected("h.example", 22));
+    assert_eq!(transport_first.close_count("h.example", 22), 0);
+    assert_eq!(transport_first.close_attempt_count("h.example", 22), 1);
+
+    // Clear close failure and force next connect's open_connection to fail so only pre-op drain
+    // can close the leaked connection.
+    {
+        let mut hooks = transport_first.hooks.lock().expect("hooks lock");
+        hooks.fail_close_host = None;
+        hooks.fail_start_forward_port = None;
+        hooks.fail_open_host = Some("h.example".to_owned());
+    }
+    tool_first
+        .execute(
+            make_invocation_with_caps(
+                831,
+                serde_json::json!({
+                    "op": "connect",
+                    "host": "h.example",
+                    "name": "retry"
+                }),
+                caps_first,
+            ),
+            make_ctx(831),
+        )
+        .await
+        .expect_err("simulated open_connection failure must fail");
+
+    assert!(
+        !transport_first.is_connected("h.example", 22),
+        "subsequent host-lock holder must retry and close connection leaked by rollback close error"
+    );
+    assert_eq!(transport_first.close_count("h.example", 22), 1);
+    assert_eq!(transport_first.close_attempt_count("h.example", 22), 2);
+    assert!(tool_first.open_session_endpoints().is_empty());
+
+    // Part 2: `commit_result` session-name conflict error + transient `close_connection` failure.
+    let tmp_second = tempfile::tempdir().expect("tempdir");
+    let (tool_second, transport_second, caps_second) = coordinated_tool(
+        tmp_second.path(),
+        &[("a.example", 0x71), ("b.example", 0x72)],
+    );
+
+    let arrived_second = Arc::new(tokio::sync::Notify::new());
+    let release_second = Arc::new(tokio::sync::Notify::new());
+    {
+        let mut hooks = transport_second.hooks.lock().expect("hooks lock");
+        hooks.open_barrier = Some(Arc::new(tokio::sync::Barrier::new(2)));
+        hooks.pause_open_host = Some((
+            "b.example".to_owned(),
+            Arc::clone(&arrived_second),
+            Arc::clone(&release_second),
+        ));
+        hooks.fail_close_host = Some("b.example".to_owned());
+    }
+
+    let tool_alpha = tool_second.clone();
+    let caps_alpha = caps_second.clone();
+    let connect_alpha = tokio::spawn(async move {
+        let outcome = tool_alpha
+            .execute(
+                make_invocation_with_caps(
+                    832,
+                    serde_json::json!({
+                        "op": "connect",
+                        "host": "a.example",
+                        "name": "shared"
+                    }),
+                    caps_alpha,
+                ),
+                make_ctx(832),
+            )
+            .await;
+        arrived_second.notified().await;
+        release_second.notify_one();
+        outcome
+    });
+
+    let tool_beta = tool_second.clone();
+    let caps_beta = caps_second.clone();
+    let connect_beta = tokio::spawn(async move {
+        tool_beta
+            .execute(
+                make_invocation_with_caps(
+                    833,
+                    serde_json::json!({
+                        "op": "connect",
+                        "host": "b.example",
+                        "name": "shared",
+                        "forward": "D:1082"
+                    }),
+                    caps_beta,
+                ),
+                make_ctx(833),
+            )
+            .await
+    });
+
+    connect_alpha
+        .await
+        .expect("join connect alpha")
+        .expect("first connect to a.example must succeed");
+    let conflict_err = connect_beta
+        .await
+        .expect("join connect beta")
+        .expect_err("conflicting connect to b.example must fail");
+    assert!(
+        matches!(&conflict_err, SdkError::InvalidArgument(msg) if msg.contains("a.example")),
+        "expected InvalidArgument naming a.example, got {conflict_err:?}"
+    );
+
+    assert_eq!(
+        transport_second.active_ports("b.example", 22),
+        Vec::<u16>::new()
+    );
+    assert!(transport_second.is_connected("b.example", 22));
+    assert_eq!(transport_second.close_count("b.example", 22), 0);
+    assert_eq!(transport_second.close_attempt_count("b.example", 22), 1);
+
+    // Clear close failure and trigger next host-lock holder on b.example.
+    {
+        let mut hooks = transport_second.hooks.lock().expect("hooks lock");
+        hooks.open_barrier = None;
+        hooks.pause_open_host = None;
+        hooks.fail_close_host = None;
+        hooks.fail_open_host = Some("b.example".to_owned());
+    }
+    tool_second
+        .execute(
+            make_invocation_with_caps(
+                834,
+                serde_json::json!({
+                    "op": "connect",
+                    "host": "b.example",
+                    "name": "other"
+                }),
+                caps_second,
+            ),
+            make_ctx(834),
+        )
+        .await
+        .expect_err("simulated open_connection failure on b.example must fail");
+
+    assert!(
+        !transport_second.is_connected("b.example", 22),
+        "subsequent host-lock holder must close b.example after commit-conflict close error"
+    );
+    assert_eq!(transport_second.close_count("b.example", 22), 1);
+    assert_eq!(transport_second.close_attempt_count("b.example", 22), 2);
+    assert!(transport_second.is_connected("a.example", 22));
+    assert_eq!(
+        tool_second
+            .open_session_endpoints()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>(),
+        ["shared"]
+    );
 }

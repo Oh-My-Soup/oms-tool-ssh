@@ -152,27 +152,17 @@ impl SshTool {
                 .map_or_default(|existing| existing.forwards.clone())
         };
 
-        // 5. Establish initial port forwards.
-        if let Err(error) = self
-            .start_forwards_locked(
-                host_guard,
-                &endpoint,
-                &active_forwards,
-                &initial_forwards,
-                &mut cleanup,
-            )
-            .await
-        {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort cleanup; the error of the forward is the one to report"
-            )]
-            let _ = self
-                .close_unused_connection_locked(host_guard, &endpoint)
-                .await;
-            cleanup.defuse();
-            return Err(error);
-        }
+        // 5. Establish initial port forwards. On error or cancellation, leaving `cleanup` armed
+        // queues started forwards and `close_if_unused` for `handle_connect`'s post-op drain so
+        // rollback is cancellation-safe and retries closing on transient close errors.
+        self.start_forwards_locked(
+            host_guard,
+            &endpoint,
+            &active_forwards,
+            &initial_forwards,
+            &mut cleanup,
+        )
+        .await?;
 
         let commit_result = {
             let mut state = self.lock_state();
@@ -217,25 +207,9 @@ impl SshTool {
             }
         };
 
-        match commit_result {
-            Ok(public_info) => {
-                cleanup.defuse();
-                Ok(public_info)
-            }
-            Err(error) => {
-                self.stop_unused_forwards_locked(host_guard, &endpoint, cleanup.started_forwards())
-                    .await;
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort cleanup; the session conflict or overflow is the error to report"
-                )]
-                let _ = self
-                    .close_unused_connection_locked(host_guard, &endpoint)
-                    .await;
-                cleanup.defuse();
-                Err(error)
-            }
-        }
+        let public_info = commit_result?;
+        cleanup.defuse();
+        Ok(public_info)
     }
 
     pub(super) async fn handle_disconnect(

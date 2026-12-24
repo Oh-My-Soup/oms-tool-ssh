@@ -1,7 +1,7 @@
 //! Session registry state, monotonic session instance IDs, and per-host async transport locking.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
 };
@@ -170,11 +170,12 @@ pub(super) struct HostLockGuard {
 }
 
 /// RAII guard that queues teardown into [`SessionState::pending_cleanup`] if an in-flight
-/// `connect` or `forward` future is dropped before committing or finishing async rollback.
+/// `connect` or `forward` future is dropped or returns an error before committing.
 pub(super) struct PendingCleanupGuard {
     state: Arc<Mutex<SessionState>>,
     endpoint: SshEndpoint,
     started_forwards: Vec<SshPortForward>,
+    in_flight_forward: Option<SshPortForward>,
     close_if_unused: bool,
     active: bool,
 }
@@ -189,6 +190,7 @@ impl PendingCleanupGuard {
             state: Arc::clone(state),
             endpoint: endpoint.clone(),
             started_forwards: Vec::new(),
+            in_flight_forward: None,
             close_if_unused,
             active: true,
         }
@@ -198,8 +200,20 @@ impl PendingCleanupGuard {
         &self.started_forwards
     }
 
-    pub(super) fn push_forward(&mut self, forward: SshPortForward) {
-        self.started_forwards.push(forward);
+    pub(super) fn begin_forward(&mut self, forward: SshPortForward) {
+        self.in_flight_forward = Some(forward);
+    }
+
+    pub(super) fn finish_forward(&mut self) {
+        if let Some(forward) = self.in_flight_forward.take() {
+            if !self.started_forwards.contains(&forward) {
+                self.started_forwards.push(forward);
+            }
+        }
+    }
+
+    pub(super) fn clear_in_flight_forward(&mut self) {
+        self.in_flight_forward = None;
     }
 
     pub(super) fn defuse(&mut self) {
@@ -213,8 +227,45 @@ impl Drop for PendingCleanupGuard {
             return;
         }
         self.active = false;
+        if let Some(in_flight) = self.in_flight_forward.take() {
+            if !self.started_forwards.contains(&in_flight) {
+                self.started_forwards.push(in_flight);
+            }
+        }
         let mut state = lock_session_state(&self.state);
         state.queue_cleanup(&self.endpoint, &self.started_forwards, self.close_if_unused);
+    }
+}
+
+/// RAII guard that re-queues any unfinished host cleanup work into
+/// [`SessionState::pending_cleanup`] if [`SshTool::drain_pending_cleanup`] is cancelled or exits
+/// early on a transport close error.
+struct DrainCleanupGuard {
+    state: Arc<Mutex<SessionState>>,
+    endpoint: SshEndpoint,
+    remaining_forwards: VecDeque<SshPortForward>,
+    close_if_unused: bool,
+}
+
+impl DrainCleanupGuard {
+    fn new(state: &Arc<Mutex<SessionState>>, pending: PendingHostCleanup) -> Self {
+        Self {
+            state: Arc::clone(state),
+            endpoint: pending.endpoint,
+            remaining_forwards: VecDeque::from(pending.forwards),
+            close_if_unused: pending.close_if_unused,
+        }
+    }
+}
+
+impl Drop for DrainCleanupGuard {
+    fn drop(&mut self) {
+        if self.remaining_forwards.is_empty() && !self.close_if_unused {
+            return;
+        }
+        let remaining = self.remaining_forwards.make_contiguous();
+        let mut state = lock_session_state(&self.state);
+        state.queue_cleanup(&self.endpoint, remaining, self.close_if_unused);
     }
 }
 
@@ -274,11 +325,7 @@ impl SshTool {
             })
     }
 
-    pub(super) fn is_forward_in_use(
-        &self,
-        endpoint: &SshEndpoint,
-        forward: &SshPortForward,
-    ) -> bool {
+    fn is_forward_in_use(&self, endpoint: &SshEndpoint, forward: &SshPortForward) -> bool {
         self.lock_state().sessions.values().any(|session| {
             session.endpoint.is_same_host(endpoint) && session.forwards.contains(forward)
         })
@@ -286,7 +333,7 @@ impl SshTool {
 
     /// Close the connection to the host of `endpoint` while holding its host lock, unless a
     /// committed session uses it or it is already closed.
-    pub(super) async fn close_unused_connection_locked(
+    async fn close_unused_connection_locked(
         &self,
         _host_guard: &HostLockGuard,
         endpoint: &SshEndpoint,
@@ -308,11 +355,12 @@ impl SshTool {
         Ok(())
     }
 
-    /// Start the `requested` forwards that are not `active` yet, recording each started forward
-    /// in `cleanup` so cancellation or error leaves no orphaned tunnel.
+    /// Start the `requested` forwards that are not `active` yet, tracking each in-flight and
+    /// started forward in `cleanup`. On error or cancellation, leaving `cleanup` armed queues
+    /// teardown for [`Self::drain_pending_cleanup`].
     pub(super) async fn start_forwards_locked(
         &self,
-        host_guard: &HostLockGuard,
+        _host_guard: &HostLockGuard,
         endpoint: &SshEndpoint,
         active: &[SshPortForward],
         requested: &[SshPortForward],
@@ -322,46 +370,54 @@ impl SshTool {
             if active.contains(forward) || cleanup.started_forwards().contains(forward) {
                 continue;
             }
+            cleanup.begin_forward(forward.clone());
             if let Err(error) = self.config.transport.start_forward(endpoint, forward).await {
-                self.stop_unused_forwards_locked(host_guard, endpoint, cleanup.started_forwards())
-                    .await;
+                cleanup.clear_in_flight_forward();
                 return Err(error);
             }
-            cleanup.push_forward(forward.clone());
+            cleanup.finish_forward();
         }
         Ok(())
     }
 
-    /// Stop forwards that no active session on the host lists, while holding its host lock. One
-    /// that fails to stop must not keep the others open.
-    pub(super) async fn stop_unused_forwards_locked(
+    /// Stop queued forwards that no active session on the host lists while holding its host lock,
+    /// advancing `guard` after each forward completes so cancellation re-queues any unstopped
+    /// ones. One that fails to stop must not keep the others open.
+    async fn drain_unused_forwards_locked(
         &self,
         _host_guard: &HostLockGuard,
-        endpoint: &SshEndpoint,
-        forwards: &[SshPortForward],
+        guard: &mut DrainCleanupGuard,
     ) {
-        if forwards.is_empty()
-            || !self
-                .lock_state()
-                .connected_hosts
-                .contains(&host_key(endpoint))
-        {
+        if guard.remaining_forwards.is_empty() {
             return;
         }
-        for forward in forwards {
-            if self.is_forward_in_use(endpoint, forward) {
-                continue;
+        let is_connected = self
+            .lock_state()
+            .connected_hosts
+            .contains(&host_key(&guard.endpoint));
+        if !is_connected {
+            guard.remaining_forwards.clear();
+            return;
+        }
+        while let Some(forward) = guard.remaining_forwards.front().cloned() {
+            if !self.is_forward_in_use(&guard.endpoint, &forward) {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best effort; closing the connection ends every forward"
+                )]
+                let _ = self
+                    .config
+                    .transport
+                    .stop_forward(&guard.endpoint, &forward)
+                    .await;
             }
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best effort; closing the connection ends every forward"
-            )]
-            let _ = self.config.transport.stop_forward(endpoint, forward).await;
+            guard.remaining_forwards.pop_front();
         }
     }
 
     /// Drain queued host cleanup work while holding the host lock, propagating a close error so
-    /// a `disconnect` caller observes transport teardown failures.
+    /// a `disconnect` caller observes transport teardown failures while re-queuing unfinished
+    /// work on error or cancellation.
     pub(super) async fn drain_pending_cleanup(
         &self,
         host_guard: &HostLockGuard,
@@ -373,17 +429,13 @@ impl SshTool {
             let Some(pending) = pending else {
                 break;
             };
-            self.stop_unused_forwards_locked(host_guard, &pending.endpoint, &pending.forwards)
+            let mut guard = DrainCleanupGuard::new(&self.state, pending);
+            self.drain_unused_forwards_locked(host_guard, &mut guard)
                 .await;
-            if pending.close_if_unused {
-                if let Err(error) = self
-                    .close_unused_connection_locked(host_guard, &pending.endpoint)
-                    .await
-                {
-                    self.lock_state()
-                        .queue_cleanup(&pending.endpoint, &[], true);
-                    return Err(error);
-                }
+            if guard.close_if_unused {
+                self.close_unused_connection_locked(host_guard, &guard.endpoint)
+                    .await?;
+                guard.close_if_unused = false;
             }
         }
         Ok(())

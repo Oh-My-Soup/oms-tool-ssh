@@ -119,20 +119,17 @@ impl SshTool {
             rec.forwards.clone()
         };
 
+        // On error or cancellation, leaving `cleanup` armed queues started forwards for
+        // `handle_forward`'s post-op drain so rollback is cancellation-safe.
         let mut cleanup = PendingCleanupGuard::new(&self.state, endpoint, false);
-        if let Err(error) = self
-            .start_forwards_locked(
-                host_guard,
-                endpoint,
-                &active_forwards,
-                requested,
-                &mut cleanup,
-            )
-            .await
-        {
-            cleanup.defuse();
-            return Err(error);
-        }
+        self.start_forwards_locked(
+            host_guard,
+            endpoint,
+            &active_forwards,
+            requested,
+            &mut cleanup,
+        )
+        .await?;
 
         let updated = self
             .lock_state()
@@ -144,14 +141,9 @@ impl SshTool {
                 session.to_public_info()
             });
 
-        let Some(public_info) = updated else {
-            self.stop_unused_forwards_locked(host_guard, endpoint, cleanup.started_forwards())
-                .await;
-            cleanup.defuse();
-            return Err(SshError::NotFound(format!(
-                "SSH session `{target_name}` closed concurrently"
-            )));
-        };
+        let public_info = updated.ok_or_else(|| {
+            SshError::NotFound(format!("SSH session `{target_name}` closed concurrently"))
+        })?;
 
         cleanup.defuse();
         Ok(public_info)
