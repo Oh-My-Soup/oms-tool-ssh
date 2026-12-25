@@ -700,7 +700,9 @@ fn wrap_posix_sh(script: &str) -> String {
 }
 
 fn portable_sha256_expr() -> &'static str {
-    r#"(sha256sum "$p" 2>/dev/null || shasum -a 256 "$p" 2>/dev/null || openssl dgst -sha256 -r "$p" 2>/dev/null) | { read -r d _rest && printf '%s' "$d"; }"#
+    // Use a POSIX brace group rather than `(...)` so interpolating inside `$( ... )` never forms
+    // `$((`, which strict POSIX shells such as `dash` parse as arithmetic expansion.
+    r#"{ sha256sum "$p" 2>/dev/null || shasum -a 256 "$p" 2>/dev/null || openssl dgst -sha256 -r "$p" 2>/dev/null; } | { read -r d _rest && printf '%s' "$d"; }"#
 }
 
 fn build_stat_command(abs_path: &str) -> String {
@@ -711,7 +713,7 @@ fn build_stat_command(abs_path: &str) -> String {
          if [ -L \"$p\" ]; then printf 'symlink\\n'; readlink -- \"$p\" 2>/dev/null || true; \
          elif [ ! -e \"$p\" ]; then printf 'missing\\n'; \
          elif [ -d \"$p\" ]; then printf 'directory\\n'; \
-         elif [ -f \"$p\" ]; then sz=$(wc -c < \"$p\" | tr -d '[:space:]'); h=$({sha_expr}); printf 'file\\n%s\\n%s\\n' \"$sz\" \"$h\"; \
+         elif [ -f \"$p\" ]; then sz=$(wc -c < \"$p\" | tr -d '[:space:]'); h=$( {sha_expr} ); printf 'file\\n%s\\n%s\\n' \"$sz\" \"$h\"; \
          else printf 'special\\n'; fi"
     );
     wrap_posix_sh(&script)
@@ -781,7 +783,7 @@ fn build_cas_edit_command(abs_path: &str, nonce: &str, expected_hex: &str) -> St
          if [ ! -e \"$p\" ]; then exit {EXIT_MISSING}; fi; \
          if [ -d \"$p\" ]; then exit {EXIT_DIRECTORY}; fi; \
          if [ ! -f \"$p\" ]; then exit {EXIT_SPECIAL}; fi; \
-         h=$({sha_expr}) || exit 1; \
+         h=$( {sha_expr} ) || exit 1; \
          if [ -z \"$h\" ]; then exit 1; fi; \
          if [ \"$h\" != {expected_quoted} ]; then printf '%s\\n' \"$h\"; exit {EXIT_CAS_MISMATCH}; fi; \
          cat \"$t\" > \"$p\""

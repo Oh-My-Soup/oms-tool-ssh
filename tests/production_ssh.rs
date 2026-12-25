@@ -2559,7 +2559,11 @@ exec /bin/sh -c "$cmd""#,
             )
             .await
             .expect_err("read_cas must fail closed when shared capture budget truncates output");
-        assert!(matches!(read_err, SshError::Transport(_)), "{read_err:?}");
+        assert!(
+            matches!(read_err, SshError::Transport(_))
+                && read_err.to_string().contains("truncated"),
+            "{read_err:?}"
+        );
 
         let edit_err = transfer
             .read_for_edit(
@@ -2572,7 +2576,11 @@ exec /bin/sh -c "$cmd""#,
             )
             .await
             .expect_err("read_for_edit must fail closed on capture truncation");
-        assert!(matches!(edit_err, SshError::Transport(_)), "{edit_err:?}");
+        assert!(
+            matches!(edit_err, SshError::Transport(_))
+                && edit_err.to_string().contains("truncated"),
+            "{edit_err:?}"
+        );
 
         let stat_err = transfer
             .stat(
@@ -2584,7 +2592,11 @@ exec /bin/sh -c "$cmd""#,
             )
             .await
             .expect_err("stat must fail closed on capture truncation");
-        assert!(matches!(stat_err, SshError::Transport(_)), "{stat_err:?}");
+        assert!(
+            matches!(stat_err, SshError::Transport(_))
+                && stat_err.to_string().contains("truncated"),
+            "{stat_err:?}"
+        );
 
         let home_err = transfer
             .resolve_remote_home(
@@ -2595,7 +2607,11 @@ exec /bin/sh -c "$cmd""#,
             )
             .await
             .expect_err("resolve_remote_home must fail closed on capture truncation");
-        assert!(matches!(home_err, SshError::Transport(_)), "{home_err:?}");
+        assert!(
+            matches!(home_err, SshError::Transport(_))
+                && home_err.to_string().contains("truncated"),
+            "{home_err:?}"
+        );
     }
 
     #[tokio::test]
@@ -4079,4 +4095,169 @@ async fn persistent_remote_shell_drains_large_stderr_without_deadlocking() {
     assert_eq!(outcome.exit_code, Some(0));
     assert_eq!(outcome.stdout, "stderr-drained-ok\n");
     shell.close().await;
+}
+
+#[tokio::test]
+async fn file_transfer_generated_posix_scripts_avoid_arithmetic_subshell_trap_and_pass_sh_syntax_check()
+ {
+    let key = PresentedHostKey::ed25519_from_raw_32([0x65; 32]);
+    let mut known_hosts = KnownHostsStore::new();
+    known_hosts.pin_host_key("posix-check.example", 22, &key);
+
+    let mock = MockSshTransport::new();
+    mock.register_host("posix-check.example", 22, key, SshHostInfo::linux_bash());
+    mock.put_remote_file(
+        "posix-check.example",
+        22,
+        "/srv/app/config.toml",
+        b"mode = \"prod\"\n".to_vec(),
+    );
+
+    let transfer = SshFileTransfer::new(Arc::new(mock.clone()), Arc::new(known_hosts));
+    let endpoint = SshEndpoint {
+        host: "posix-check.example".to_owned(),
+        username: Some("ops".to_owned()),
+        port: 22,
+        explicit_port: false,
+    };
+    let mut open_sessions = BTreeMap::new();
+    open_sessions.insert("posix".to_owned(), endpoint.clone());
+    let caps = vec![tcp_cap("posix-check.example", 22)];
+
+    let _home = transfer
+        .resolve_remote_home(
+            &endpoint,
+            &AuthMethod::Agent,
+            &caps,
+            &mut CancelSignal::never(),
+        )
+        .await
+        .expect("resolve_remote_home");
+    let stat = transfer
+        .stat(
+            "ssh://posix/srv/app/config.toml",
+            &open_sessions,
+            &AuthMethod::Agent,
+            &caps,
+            &mut CancelSignal::never(),
+        )
+        .await
+        .expect("stat");
+    let _read = transfer
+        .read_cas(
+            "ssh://posix/srv/app/config.toml",
+            &open_sessions,
+            &AuthMethod::Agent,
+            None,
+            &caps,
+            &mut CancelSignal::never(),
+        )
+        .await
+        .expect("read_cas");
+    let read_edit = transfer
+        .read_for_edit(
+            "ssh://posix/srv/app/config.toml",
+            &open_sessions,
+            &AuthMethod::Agent,
+            None,
+            &caps,
+            &mut CancelSignal::never(),
+        )
+        .await
+        .expect("read_for_edit");
+    let _written = transfer
+        .write(
+            "ssh://posix/srv/app/new.toml",
+            &open_sessions,
+            &AuthMethod::Agent,
+            b"ok = true\n",
+            &caps,
+            &mut CancelSignal::never(),
+        )
+        .await
+        .expect("write");
+    let _edited = transfer
+        .cas_edit(
+            "ssh://posix/srv/app/config.toml",
+            &open_sessions,
+            &AuthMethod::Agent,
+            stat.sha256.as_ref().unwrap_or(&read_edit.sha256),
+            b"mode = \"staging\"\n",
+            &caps,
+            &mut CancelSignal::never(),
+        )
+        .await
+        .expect("cas_edit");
+    let _listed = transfer
+        .list_dir(
+            "ssh://posix/srv/app",
+            &open_sessions,
+            &AuthMethod::Agent,
+            &caps,
+            &mut CancelSignal::never(),
+        )
+        .await
+        .expect("list_dir");
+
+    let recorded = mock.executed_commands();
+    assert_eq!(
+        recorded.len(),
+        7,
+        "expected 7 generated file-transfer scripts, got {}",
+        recorded.len()
+    );
+
+    for entry in &recorded {
+        let inner = entry
+            .command
+            .strip_prefix("sh -c '")
+            .and_then(|rest| rest.strip_suffix('\''))
+            .expect("file transfer commands must be wrapped with `sh -c '...'`")
+            .replace("'\\''", "'");
+
+        assert!(
+            !inner.contains("$(("),
+            "POSIX sh (`dash`) parses `$( (` without whitespace as arithmetic expansion `$((`: {inner}"
+        );
+        assert!(
+            !inner.contains("(("),
+            "POSIX sh scripts must not contain adjacent `((` subshells: {inner}"
+        );
+        assert!(
+            !inner.contains("[["),
+            "POSIX sh scripts must not use bash `[[` conditionals: {inner}"
+        );
+        assert!(
+            !inner.contains("pipefail"),
+            "POSIX sh scripts must not rely on `pipefail`: {inner}"
+        );
+
+        #[cfg(unix)]
+        {
+            for shell_path in ["/bin/sh", "/bin/dash", "/usr/bin/dash"] {
+                if !std::path::Path::new(shell_path).exists() {
+                    continue;
+                }
+                let outer_check = std::process::Command::new(shell_path)
+                    .args(["-n", "-c", &entry.command])
+                    .output()
+                    .expect("run shell -n on outer command");
+                assert!(
+                    outer_check.status.success(),
+                    "{shell_path} -n rejected outer command `{}`: {}",
+                    entry.command,
+                    String::from_utf8_lossy(&outer_check.stderr)
+                );
+                let inner_check = std::process::Command::new(shell_path)
+                    .args(["-n", "-c", &inner])
+                    .output()
+                    .expect("run shell -n on inner script");
+                assert!(
+                    inner_check.status.success(),
+                    "{shell_path} -n rejected inner script `{inner}`: {}",
+                    String::from_utf8_lossy(&inner_check.stderr)
+                );
+            }
+        }
+    }
 }
