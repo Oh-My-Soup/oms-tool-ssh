@@ -272,6 +272,13 @@ struct MockHostEntry {
     virtual_fs: Option<MockVirtualFs>,
 }
 
+#[derive(Clone, Copy)]
+struct MockExecRequest<'a> {
+    command: &'a str,
+    stdin: &'a [u8],
+    proxy_jump: &'a [SshEndpoint],
+}
+
 /// Recorded remote command execution audit entry on [`MockSshTransport`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedSshExec {
@@ -280,6 +287,7 @@ pub struct RecordedSshExec {
     pub username: Option<String>,
     pub auth_kind: String,
     pub command: String,
+    pub proxy_jump: Vec<SshEndpoint>,
 }
 
 #[derive(Default)]
@@ -287,6 +295,7 @@ struct MockSshState {
     hosts: BTreeMap<(String, u16), MockHostEntry>,
     connected: BTreeMap<(String, u16), bool>,
     forwards: BTreeMap<(String, u16), Vec<SshPortForward>>,
+    proxy_jumps: BTreeMap<(String, u16), Vec<SshEndpoint>>,
     exec_log: Vec<RecordedSshExec>,
 }
 
@@ -437,6 +446,14 @@ impl MockSshTransport {
             .unwrap_or_default()
     }
 
+    pub fn proxy_jump_for(&self, host: &str, port: u16) -> Vec<SshEndpoint> {
+        self.lock_state()
+            .proxy_jumps
+            .get(&(host.to_ascii_lowercase(), port))
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub fn executed_commands(&self) -> Vec<RecordedSshExec> {
         self.lock_state().exec_log.clone()
     }
@@ -445,11 +462,15 @@ impl MockSshTransport {
         &self,
         endpoint: &SshEndpoint,
         auth: &AuthMethod,
-        command: &str,
-        stdin: &[u8],
+        request: MockExecRequest<'_>,
         max_output_bytes: usize,
         cancel: &CancelSignal,
     ) -> Result<SshExecOutcome, SshError> {
+        let MockExecRequest {
+            command,
+            stdin,
+            proxy_jump,
+        } = request;
         if cancel.is_cancelled() {
             return Err(SshError::Cancelled(
                 "mock SSH exec cancelled before dispatch".into(),
@@ -464,12 +485,18 @@ impl MockSshTransport {
             )));
         }
 
+        let recorded_jump = if proxy_jump.is_empty() {
+            guard.proxy_jumps.get(&key).cloned().unwrap_or_default()
+        } else {
+            proxy_jump.to_vec()
+        };
         guard.exec_log.push(RecordedSshExec {
             host: endpoint.host.clone(),
             port: endpoint.port,
             username: endpoint.username.clone(),
             auth_kind: auth.public_kind().to_owned(),
             command: command.to_owned(),
+            proxy_jump: recorded_jump,
         });
 
         let entry = guard.hosts.get_mut(&key).ok_or_else(|| {
@@ -535,6 +562,16 @@ impl SshTransport for MockSshTransport {
         Ok(entry.host_key.clone())
     }
 
+    fn set_proxy_jump(&self, endpoint: &SshEndpoint, hops: &[SshEndpoint]) {
+        let mut guard = self.lock_state();
+        let key = (endpoint.host.to_ascii_lowercase(), endpoint.port);
+        if hops.is_empty() {
+            guard.proxy_jumps.remove(&key);
+        } else {
+            guard.proxy_jumps.insert(key, hops.to_vec());
+        }
+    }
+
     async fn open_connection(
         &self,
         endpoint: &SshEndpoint,
@@ -597,7 +634,17 @@ impl SshTransport for MockSshTransport {
         max_output_bytes: usize,
         cancel: &mut CancelSignal,
     ) -> Result<SshExecOutcome, SshError> {
-        self.execute_mock(endpoint, auth, command, &[], max_output_bytes, cancel)
+        self.execute_mock(
+            endpoint,
+            auth,
+            MockExecRequest {
+                command,
+                stdin: &[],
+                proxy_jump: &[],
+            },
+            max_output_bytes,
+            cancel,
+        )
     }
 
     async fn exec_command_with_stdin(
@@ -610,7 +657,41 @@ impl SshTransport for MockSshTransport {
         max_output_bytes: usize,
         cancel: &mut CancelSignal,
     ) -> Result<SshExecOutcome, SshError> {
-        self.execute_mock(endpoint, auth, command, stdin, max_output_bytes, cancel)
+        self.execute_mock(
+            endpoint,
+            auth,
+            MockExecRequest {
+                command,
+                stdin,
+                proxy_jump: &[],
+            },
+            max_output_bytes,
+            cancel,
+        )
+    }
+
+    async fn exec_command_with_stdin_and_proxy_jump(
+        &self,
+        endpoint: &SshEndpoint,
+        auth: &AuthMethod,
+        command: &str,
+        stdin: &[u8],
+        proxy_jump: &[SshEndpoint],
+        _timeout: Duration,
+        max_output_bytes: usize,
+        cancel: &mut CancelSignal,
+    ) -> Result<SshExecOutcome, SshError> {
+        self.execute_mock(
+            endpoint,
+            auth,
+            MockExecRequest {
+                command,
+                stdin,
+                proxy_jump,
+            },
+            max_output_bytes,
+            cancel,
+        )
     }
 
     async fn close_connection(&self, endpoint: &SshEndpoint) -> Result<(), SshError> {

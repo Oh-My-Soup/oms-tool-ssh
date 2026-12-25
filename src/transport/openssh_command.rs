@@ -99,7 +99,9 @@ pub struct BuiltOpenSshCommand {
 /// - `-F none`, so that no `ssh_config` file is read
 /// - `-oUserKnownHostsFile=<verified_path>`
 /// - `-oGlobalKnownHostsFile=` with the null device
-/// - `-oProxyCommand=none`
+/// - `-oProxyJump=<validated_hops|none>` strictly before `-oProxyCommand=none` (OpenSSH
+///   first-match-wins precedence requires `ProxyJump` before `ProxyCommand=none` so jump hops
+///   take effect while still blocking any fallback `ProxyCommand`)
 /// - `-oPermitLocalCommand=no`
 /// - `-oForwardAgent=no`
 /// - `--` end-of-options sentinel immediately before `<hostname>` and optional `<remote_command>`
@@ -216,8 +218,8 @@ impl OpenSshCommandBuilder {
             "-oStrictHostKeyChecking=yes".to_owned(),
             format!("-oUserKnownHostsFile={known_hosts}"),
             format!("-oGlobalKnownHostsFile={NULL_DEVICE}"),
-            "-oProxyCommand=none".to_owned(),
             proxy_jump_opt,
+            "-oProxyCommand=none".to_owned(),
             "-oPermitLocalCommand=no".to_owned(),
             "-oKnownHostsCommand=none".to_owned(),
             format!("-oClearAllForwardings={clear_all_val}"),
@@ -478,6 +480,52 @@ mod tests {
             );
         } else {
             assert!(with_backslash.is_err());
+        }
+    }
+
+    #[test]
+    fn proxy_jump_option_precedes_proxy_command_none_for_openssh_first_match_precedence() {
+        let builder = OpenSshCommandBuilder::new("/usr/bin/ssh", "/tmp/known_hosts");
+        let endpoint = SshEndpoint {
+            host: "target.example.com".to_owned(),
+            username: Some("deploy".to_owned()),
+            port: 22,
+            explicit_port: false,
+        };
+        let hop = SshEndpoint {
+            host: "bastion.example.com".to_owned(),
+            username: Some("jump".to_owned()),
+            port: 2201,
+            explicit_port: true,
+        };
+
+        for hops in [&[][..], &[hop][..]] {
+            let built = builder
+                .build_with_options(
+                    &endpoint,
+                    &AuthMethod::Agent,
+                    &OpenSshCommandOptions {
+                        proxy_jump: hops,
+                        remote_command: Some("id"),
+                        ..OpenSshCommandOptions::default()
+                    },
+                )
+                .expect("build command");
+            let jump_idx = built
+                .args
+                .iter()
+                .position(|arg| arg.starts_with("-oProxyJump="))
+                .expect("-oProxyJump= must be present");
+            let cmd_idx = built
+                .args
+                .iter()
+                .position(|arg| arg == "-oProxyCommand=none")
+                .expect("-oProxyCommand=none must be present");
+            assert!(
+                jump_idx < cmd_idx,
+                "OpenSSH first-match-wins requires -oProxyJump before -oProxyCommand=none: {:?}",
+                built.args
+            );
         }
     }
 }

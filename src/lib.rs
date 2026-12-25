@@ -72,10 +72,11 @@ pub use oms_sdk::Tool as ToolExecutor;
 use oms_sdk::{RpcToolServer, SdkError, default_handshake_info};
 use oms_wire::{WireLimits, proto::HandshakeInfo};
 pub use persistent_shell::{
-    DEFAULT_SHELL_MAX_OUTPUT_BYTES, MAX_PERSISTENT_SHELL_SESSIONS_CAP, MAX_SHELL_OUTPUT_BYTES_CAP,
-    MAX_STATE_TRAILER_BYTES, ParsedShellFrame, PersistentRemoteShell, PersistentShellLimits,
-    PersistentShellManager, PosixRemoteShell, RemoteShellExecOutcome, RemoteShellState, ShellEpoch,
-    ShellFrameParser, build_framed_shell_packet, generate_frame_nonce,
+    DEFAULT_SHELL_MAX_OUTPUT_BYTES, MAX_PERSISTENT_SHELL_COMMAND_BYTES,
+    MAX_PERSISTENT_SHELL_SESSIONS_CAP, MAX_SHELL_OUTPUT_BYTES_CAP, MAX_STATE_TRAILER_BYTES,
+    ParsedShellFrame, PersistentRemoteShell, PersistentShellLimits, PersistentShellManager,
+    PosixRemoteShell, RemoteShellExecOutcome, RemoteShellState, ShellEpoch, ShellFrameParser,
+    build_framed_shell_packet, generate_frame_nonce,
 };
 pub use security::{
     MAX_SESSION_NAME_LEN, ParsedDestination, PortForwardPolicy, SshForwardType, SshPortForward,

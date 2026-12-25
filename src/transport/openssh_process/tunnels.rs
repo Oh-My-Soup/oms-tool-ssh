@@ -2,14 +2,14 @@
 //! `-O cancel`) or supervised dedicated OpenSSH tunnel processes (`-N -oExitOnForwardFailure=yes`)
 //! with strict [`PortForwardPolicy`] enforcement.
 
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use oms_confinement::StdioConfig;
 use oms_sdk::CancelSignal;
 
 use super::{
     ConfinedOpenSshTransport,
-    child::{ActiveTunnel, MAX_TUNNEL_DIAGNOSTIC_BYTES, TunnelKind, drain_bounded_stderr},
+    child::{ActiveTunnel, MAX_TUNNEL_DIAGNOSTIC_BYTES, TunnelKind, TunnelOutputDrains},
     host_id,
 };
 use crate::{
@@ -26,25 +26,29 @@ impl ConfinedOpenSshTransport {
     pub(super) async fn start_forward_internal(
         &self,
         endpoint: &SshEndpoint,
+        explicit_auth: Option<&AuthMethod>,
         forward: &SshPortForward,
         policy: PortForwardPolicy,
     ) -> Result<(), SshError> {
         enforce_port_forward_policy(forward, policy, false, &[])?;
 
         let id = host_id(endpoint);
-        let auth = self
-            .lock_host_auth()
-            .get(&id)
-            .cloned()
-            .unwrap_or(AuthMethod::Agent);
+        let auth = match explicit_auth {
+            Some(auth) => auth.clone(),
+            None => self.resolve_endpoint_auth(endpoint)?,
+        };
 
-        // Idempotent reuse if an active tunnel is already running for this exact spec.
+        // Idempotent reuse ONLY if an active tunnel is already running for this exact
+        // (username, auth, forward) so sibling users/credentials never hijack each other's tunnels.
         {
             let mut tunnels = self.lock_tunnels();
             if let Some(list) = tunnels.get_mut(&id) {
                 let mut existing_alive = false;
                 list.retain_mut(|tunnel| {
-                    if tunnel.forward != *forward {
+                    if tunnel.forward != *forward
+                        || tunnel.endpoint.username != endpoint.username
+                        || tunnel.auth != auth
+                    {
                         return true;
                     }
                     match &mut tunnel.kind {
@@ -71,7 +75,7 @@ impl ConfinedOpenSshTransport {
         // Mode A: Multiplexed ControlMaster `-O forward`.
         if let Some(manager) = &self.control_master {
             if manager.is_enabled() {
-                if let Some(master) = manager.master_for(endpoint) {
+                if let Some(master) = manager.master_for(endpoint, &auth) {
                     let forwards = [forward.clone()];
                     let options = OpenSshCommandOptions {
                         forwards: &forwards,
@@ -83,7 +87,8 @@ impl ConfinedOpenSshTransport {
                         ..OpenSshCommandOptions::default()
                     };
                     let built = self.builder.build_with_options(endpoint, &auth, &options)?;
-                    let extra = self.build_extra_access(None, None, Some(manager.socket_dir()));
+                    let extra =
+                        self.build_extra_access(None, None, Some(manager.socket_dir()), false);
                     let outcome = self
                         .spawn_and_capture(
                             &built,
@@ -106,11 +111,13 @@ impl ConfinedOpenSshTransport {
                             forward.flag, forward.spec, outcome.exit_code
                         )));
                     }
-                    manager.record_forward(endpoint, forward);
+                    manager.record_forward(endpoint, &auth, forward);
                     self.lock_tunnels()
                         .entry(id)
                         .or_default()
                         .push(ActiveTunnel {
+                            endpoint: endpoint.clone(),
+                            auth,
                             forward: forward.clone(),
                             kind: TunnelKind::ControlMasterManaged {
                                 socket_path: master.socket_path,
@@ -147,8 +154,12 @@ impl ConfinedOpenSshTransport {
             cred_guard.as_ref(),
             askpass_cfg.as_ref().map(|cfg| cfg.program.as_path()),
             None,
+            !proxy_jump.is_empty(),
         );
         let mut child = self.spawn_child(&built, StdioConfig::NullStdinPipedOutputs, &extra)?;
+        // Drain stdout/stderr continuously starting BEFORE the readiness probe so the tunnel
+        // process can never block on a full kernel pipe buffer during startup or long-lived runs.
+        let mut output_drains = TunnelOutputDrains::spawn(&mut child);
 
         let early_exit = tokio::select! {
             wait_res = child.wait() => Some(wait_res),
@@ -156,7 +167,9 @@ impl ConfinedOpenSshTransport {
         };
 
         if let Some(wait_res) = early_exit {
-            let stderr_text = drain_bounded_stderr(child.take_stderr()).await;
+            child.kill_tree().await;
+            let stderr_text = output_drains.collect_stderr_on_exit().await;
+            drop(output_drains);
             drop(child);
             drop(cred_guard);
             let exit_desc = match wait_res {
@@ -178,23 +191,31 @@ impl ConfinedOpenSshTransport {
             .entry(id)
             .or_default()
             .push(ActiveTunnel {
+                endpoint: endpoint.clone(),
+                auth,
                 forward: forward.clone(),
                 kind: TunnelKind::DedicatedProcess {
                     child: Box::new(child),
                     credential_guard: cred_guard,
+                    output_drains,
                 },
             });
         Ok(())
     }
 
-    pub(super) async fn stop_tunnel(&self, endpoint: &SshEndpoint, tunnel: ActiveTunnel) {
-        match tunnel.kind {
+    /// Stop one tracked tunnel, returning `Err` if a `ControlMaster` `-O cancel` command fails so
+    /// callers never observe false `Ok(())` when a forward remains active on the master.
+    pub(super) async fn stop_tunnel(&self, tunnel: &mut ActiveTunnel) -> Result<(), SshError> {
+        match &mut tunnel.kind {
             TunnelKind::DedicatedProcess {
-                mut child,
+                child,
                 credential_guard,
+                output_drains,
             } => {
                 child.kill_tree().await;
-                drop(credential_guard);
+                output_drains.abort();
+                drop(credential_guard.take());
+                Ok(())
             }
             TunnelKind::ControlMasterManaged { socket_path } => {
                 let forwards = [tunnel.forward.clone()];
@@ -202,38 +223,102 @@ impl ConfinedOpenSshTransport {
                     forwards: &forwards,
                     control_master: ControlMasterArgMode::ControlOp {
                         command: ControlCommand::Cancel,
-                        socket_path: &socket_path,
+                        socket_path,
                     },
                     clear_all_forwardings: Some(false),
                     ..OpenSshCommandOptions::default()
                 };
-                if let Ok(built) =
+                let built =
                     self.builder
-                        .build_with_options(endpoint, &AuthMethod::Agent, &options)
-                {
-                    let extra = self.build_extra_access(
-                        None,
-                        None,
-                        self.control_master
-                            .as_ref()
-                            .map(|manager| manager.socket_dir()),
-                    );
-                    drop(
-                        self.spawn_and_capture(
-                            &built,
-                            &[],
-                            Duration::from_secs(10),
-                            MAX_TUNNEL_DIAGNOSTIC_BYTES,
-                            &mut CancelSignal::never(),
-                            &extra,
-                        )
-                        .await,
-                    );
+                        .build_with_options(&tunnel.endpoint, &tunnel.auth, &options)?;
+                let extra = self.build_extra_access(
+                    None,
+                    None,
+                    self.control_master
+                        .as_ref()
+                        .map(|manager| manager.socket_dir()),
+                    false,
+                );
+                let outcome = self
+                    .spawn_and_capture(
+                        &built,
+                        &[],
+                        Duration::from_secs(10),
+                        MAX_TUNNEL_DIAGNOSTIC_BYTES,
+                        &mut CancelSignal::never(),
+                        &extra,
+                    )
+                    .await?;
+                if outcome.exit_code != Some(0) {
+                    let stderr_trimmed = outcome.stderr.trim();
+                    let detail = if stderr_trimmed.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {stderr_trimmed}")
+                    };
+                    return Err(SshError::Transport(format!(
+                        "ControlMaster `-O cancel {} {}` failed (exit {:?}){detail}",
+                        tunnel.forward.flag, tunnel.forward.spec, outcome.exit_code
+                    )));
                 }
                 if let Some(manager) = &self.control_master {
-                    manager.remove_forward(endpoint, &tunnel.forward);
+                    manager.remove_forward(&tunnel.endpoint, &tunnel.auth, &tunnel.forward);
                 }
+                Ok(())
             }
         }
+    }
+
+    /// Send `-O exit` to a `ControlMaster` socket. Treats an already-dead control socket as clean
+    /// teardown while propagating real spawn or exit failures.
+    pub(super) async fn exit_control_master(
+        &self,
+        endpoint: &SshEndpoint,
+        socket_path: &Path,
+        socket_dir: &Path,
+        timeout: Duration,
+    ) -> Result<(), SshError> {
+        let options = OpenSshCommandOptions {
+            control_master: ControlMasterArgMode::ControlOp {
+                command: ControlCommand::Exit,
+                socket_path,
+            },
+            ..OpenSshCommandOptions::default()
+        };
+        let built = self
+            .builder
+            .build_with_options(endpoint, &AuthMethod::Agent, &options)?;
+        let extra = self.build_extra_access(None, None, Some(socket_dir), false);
+        let outcome = self
+            .spawn_and_capture(
+                &built,
+                &[],
+                timeout,
+                MAX_TUNNEL_DIAGNOSTIC_BYTES,
+                &mut CancelSignal::never(),
+                &extra,
+            )
+            .await?;
+        if outcome.exit_code == Some(0) {
+            return Ok(());
+        }
+        let stderr_lower = outcome.stderr.to_ascii_lowercase();
+        if stderr_lower.contains("no such file or directory")
+            || stderr_lower.contains("connection refused")
+            || stderr_lower.contains("not running")
+        {
+            return Ok(());
+        }
+        let stderr_trimmed = outcome.stderr.trim();
+        let detail = if stderr_trimmed.is_empty() {
+            String::new()
+        } else {
+            format!(": {stderr_trimmed}")
+        };
+        Err(SshError::Transport(format!(
+            "ControlMaster `-O exit` failed for `{}` (exit {:?}){detail}",
+            endpoint.format_address(),
+            outcome.exit_code
+        )))
     }
 }

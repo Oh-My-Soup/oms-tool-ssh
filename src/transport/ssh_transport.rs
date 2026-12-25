@@ -41,6 +41,12 @@ pub trait SshTransport: Send + Sync {
         Ok(vec![self.fetch_host_key(endpoint).await?])
     }
 
+    /// Bind validated `ProxyJump` bastion hops for connections targeting `endpoint` (an empty
+    /// slice clears any previously bound endpoint-specific hops).
+    fn set_proxy_jump(&self, endpoint: &SshEndpoint, hops: &[SshEndpoint]) {
+        let _ = (endpoint, hops);
+    }
+
     /// Establish/verify an SSH session and return probed remote OS/shell metadata.
     async fn open_connection(
         &self,
@@ -70,12 +76,42 @@ pub trait SshTransport: Send + Sync {
         self.start_forward(endpoint, forward).await
     }
 
+    /// Start an authorized port-forward tunnel on `endpoint` with an explicit [`AuthMethod`] and
+    /// [`PortForwardPolicy`] so sibling credentials on the same `(host, port)` never share or
+    /// hijack each other's `ControlMaster` socket.
+    ///
+    /// Default implementation delegates to [`Self::start_forward_with_policy`].
+    async fn start_forward_with_auth(
+        &self,
+        endpoint: &SshEndpoint,
+        auth: &AuthMethod,
+        forward: &SshPortForward,
+        policy: PortForwardPolicy,
+    ) -> Result<(), SshError> {
+        let _ = auth;
+        self.start_forward_with_policy(endpoint, forward, policy)
+            .await
+    }
+
     /// Stop an active port-forward tunnel on `endpoint`.
     async fn stop_forward(
         &self,
         endpoint: &SshEndpoint,
         forward: &SshPortForward,
     ) -> Result<(), SshError>;
+
+    /// Stop an active port-forward tunnel bound to `(endpoint, auth)`.
+    ///
+    /// Default implementation delegates to [`Self::stop_forward`].
+    async fn stop_forward_with_auth(
+        &self,
+        endpoint: &SshEndpoint,
+        auth: &AuthMethod,
+        forward: &SshPortForward,
+    ) -> Result<(), SshError> {
+        let _ = auth;
+        self.stop_forward(endpoint, forward).await
+    }
 
     /// Execute a bounded remote command over an established SSH session.
     async fn exec_command(
@@ -115,6 +151,51 @@ pub trait SshTransport: Send + Sync {
         Err(SshError::Transport(
             "this SSH transport does not support piped stdin transfers".to_owned(),
         ))
+    }
+
+    /// Execute a bounded remote command with optional binary `stdin` and explicit per-call
+    /// `ProxyJump` hops (used by `SshTool` and `SshFileTransfer` so concurrent callers targeting
+    /// the same host with different `ProxyJump` routes never race on shared transport state).
+    ///
+    /// Default implementation delegates to [`Self::exec_command_with_stdin`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors `exec_command_with_stdin` with one additive `proxy_jump` slice"
+    )]
+    async fn exec_command_with_stdin_and_proxy_jump(
+        &self,
+        endpoint: &SshEndpoint,
+        auth: &AuthMethod,
+        command: &str,
+        stdin: &[u8],
+        proxy_jump: &[SshEndpoint],
+        timeout: Duration,
+        max_output_bytes: usize,
+        cancel: &mut CancelSignal,
+    ) -> Result<SshExecOutcome, SshError> {
+        let _ = proxy_jump;
+        self.exec_command_with_stdin(
+            endpoint,
+            auth,
+            command,
+            stdin,
+            timeout,
+            max_output_bytes,
+            cancel,
+        )
+        .await
+    }
+
+    /// Tear down credential-scoped state (such as a `ControlMaster` socket) for `(endpoint, auth)`
+    /// when a session disconnects while sibling sessions with different users/credentials remain
+    /// open on the same host.
+    async fn close_session_auth(
+        &self,
+        endpoint: &SshEndpoint,
+        auth: &AuthMethod,
+    ) -> Result<(), SshError> {
+        let _ = (endpoint, auth);
+        Ok(())
     }
 
     /// Tear down the SSH connection and all associated tunnels for the host of `endpoint`. Called

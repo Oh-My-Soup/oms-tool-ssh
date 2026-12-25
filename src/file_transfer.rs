@@ -178,15 +178,20 @@ impl SshFileTransfer {
         Ok((tramp, resolved))
     }
 
-    /// Verify capability grants and `known_hosts` host-key pinning before contacting `endpoint`.
+    /// Verify capability grants (for both `endpoint` and any `ProxyJump` hops) and `known_hosts`
+    /// host-key pinning before contacting `endpoint`.
     async fn verify_access(
         &self,
         endpoint: &SshEndpoint,
+        proxy_jump: &[SshEndpoint],
         auth: &AuthMethod,
         granted_capabilities: &[CapabilitySpec],
     ) -> Result<(), SshError> {
         if self.config.enforce_network_capabilities {
             verify_network_connect_capability(&endpoint.host, endpoint.port, granted_capabilities)?;
+            for hop in proxy_jump {
+                verify_network_connect_capability(&hop.host, hop.port, granted_capabilities)?;
+            }
         }
         if self.config.enforce_secret_use_capabilities {
             if let Some(secret_handle) = auth.secret_handle() {
@@ -229,12 +234,43 @@ impl SshFileTransfer {
         granted_capabilities: &[CapabilitySpec],
         cancel: &mut CancelSignal,
     ) -> Result<String, SshError> {
-        self.verify_access(endpoint, auth, granted_capabilities)
+        let proxy_jump = match &self.ssh_config {
+            Some(cfg) => cfg.resolve_checked(&endpoint.host)?.proxy_jump,
+            None => Vec::new(),
+        };
+        self.resolve_remote_home_with_proxy_jump(
+            endpoint,
+            &proxy_jump,
+            auth,
+            granted_capabilities,
+            cancel,
+        )
+        .await
+    }
+
+    async fn resolve_remote_home_with_proxy_jump(
+        &self,
+        endpoint: &SshEndpoint,
+        proxy_jump: &[SshEndpoint],
+        auth: &AuthMethod,
+        granted_capabilities: &[CapabilitySpec],
+        cancel: &mut CancelSignal,
+    ) -> Result<String, SshError> {
+        self.verify_access(endpoint, proxy_jump, auth, granted_capabilities)
             .await?;
         let command = wrap_posix_sh(r#"printf '\000%s\000' "$HOME""#);
         let outcome = self
             .transport
-            .exec_command(endpoint, auth, &command, self.config.timeout, 8192, cancel)
+            .exec_command_with_stdin_and_proxy_jump(
+                endpoint,
+                auth,
+                &command,
+                &[],
+                proxy_jump,
+                self.config.timeout,
+                8192,
+                cancel,
+            )
             .await?;
         if outcome.timed_out {
             return Err(SshError::TimedOut(
@@ -270,13 +306,24 @@ impl SshFileTransfer {
         auth: &AuthMethod,
         granted_capabilities: &[CapabilitySpec],
         cancel: &mut CancelSignal,
-    ) -> Result<(SshEndpoint, String), SshError> {
+    ) -> Result<(SshEndpoint, Vec<SshEndpoint>, String), SshError> {
         let (_tramp, resolved) = self.resolve_location(raw_path, open_sessions)?;
-        self.verify_access(&resolved.endpoint, auth, granted_capabilities)
-            .await?;
+        self.verify_access(
+            &resolved.endpoint,
+            &resolved.proxy_jump,
+            auth,
+            granted_capabilities,
+        )
+        .await?;
         let abs_path = if resolved.home_relative {
             let home = self
-                .resolve_remote_home(&resolved.endpoint, auth, granted_capabilities, cancel)
+                .resolve_remote_home_with_proxy_jump(
+                    &resolved.endpoint,
+                    &resolved.proxy_jump,
+                    auth,
+                    granted_capabilities,
+                    cancel,
+                )
                 .await?;
             let home_trimmed = home.trim_end_matches('/');
             let combined = if resolved.remote_path == "~" {
@@ -295,7 +342,7 @@ impl SshFileTransfer {
         } else {
             resolved.remote_path
         };
-        Ok((resolved.endpoint, abs_path))
+        Ok((resolved.endpoint, resolved.proxy_jump, abs_path))
     }
 
     /// Inspect metadata (`kind`, `size_bytes`, `sha256`, `link_target`) for a remote `ssh://` or
@@ -308,16 +355,18 @@ impl SshFileTransfer {
         granted_capabilities: &[CapabilitySpec],
         cancel: &mut CancelSignal,
     ) -> Result<RemoteStatResult, SshError> {
-        let (endpoint, abs_path) = self
+        let (endpoint, proxy_jump, abs_path) = self
             .resolve_effective_path(raw_path, open_sessions, auth, granted_capabilities, cancel)
             .await?;
         let command = build_stat_command(&abs_path);
         let outcome = self
             .transport
-            .exec_command(
+            .exec_command_with_stdin_and_proxy_jump(
                 &endpoint,
                 auth,
                 &command,
+                &[],
+                &proxy_jump,
                 self.config.timeout,
                 16 * 1024,
                 cancel,
@@ -400,7 +449,7 @@ impl SshFileTransfer {
         let effective_max = max_bytes
             .unwrap_or(self.config.max_transfer_bytes)
             .clamp(1, self.config.max_transfer_bytes);
-        let (endpoint, abs_path) = self
+        let (endpoint, proxy_jump, abs_path) = self
             .resolve_effective_path(raw_path, open_sessions, auth, granted_capabilities, cancel)
             .await?;
 
@@ -409,10 +458,12 @@ impl SshFileTransfer {
         let b64_budget = base64_output_budget(probe_bytes);
         let outcome = self
             .transport
-            .exec_command(
+            .exec_command_with_stdin_and_proxy_jump(
                 &endpoint,
                 auth,
                 &command,
+                &[],
+                &proxy_jump,
                 self.config.timeout,
                 b64_budget,
                 cancel,
@@ -470,7 +521,7 @@ impl SshFileTransfer {
                 self.config.max_transfer_bytes
             )));
         }
-        let (endpoint, abs_path) = self
+        let (endpoint, proxy_jump, abs_path) = self
             .resolve_effective_path(raw_path, open_sessions, auth, granted_capabilities, cancel)
             .await?;
         if abs_path.ends_with('/') {
@@ -483,11 +534,12 @@ impl SshFileTransfer {
         let command = build_write_command(&abs_path, &nonce);
         let outcome = self
             .transport
-            .exec_command_with_stdin(
+            .exec_command_with_stdin_and_proxy_jump(
                 &endpoint,
                 auth,
                 &command,
                 content,
+                &proxy_jump,
                 self.config.timeout,
                 8192,
                 cancel,
@@ -533,7 +585,7 @@ impl SshFileTransfer {
                 self.config.max_transfer_bytes
             )));
         }
-        let (endpoint, abs_path) = self
+        let (endpoint, proxy_jump, abs_path) = self
             .resolve_effective_path(raw_path, open_sessions, auth, granted_capabilities, cancel)
             .await?;
         if abs_path.ends_with('/') {
@@ -546,11 +598,12 @@ impl SshFileTransfer {
         let command = build_cas_edit_command(&abs_path, &nonce, expected_sha256.as_hex());
         let outcome = self
             .transport
-            .exec_command_with_stdin(
+            .exec_command_with_stdin_and_proxy_jump(
                 &endpoint,
                 auth,
                 &command,
                 new_content,
+                &proxy_jump,
                 self.config.timeout,
                 8192,
                 cancel,
@@ -589,16 +642,18 @@ impl SshFileTransfer {
         granted_capabilities: &[CapabilitySpec],
         cancel: &mut CancelSignal,
     ) -> Result<Vec<RemoteDirEntry>, SshError> {
-        let (endpoint, abs_path) = self
+        let (endpoint, proxy_jump, abs_path) = self
             .resolve_effective_path(raw_path, open_sessions, auth, granted_capabilities, cancel)
             .await?;
         let command = build_list_dir_command(&abs_path);
         let outcome = self
             .transport
-            .exec_command(
+            .exec_command_with_stdin_and_proxy_jump(
                 &endpoint,
                 auth,
                 &command,
+                &[],
+                &proxy_jump,
                 self.config.timeout,
                 MAX_REMOTE_DIR_LIST_BYTES,
                 cancel,
@@ -632,7 +687,7 @@ fn portable_sha256_expr() -> &'static str {
     r#"(sha256sum "$p" 2>/dev/null || shasum -a 256 "$p" 2>/dev/null || openssl dgst -sha256 -r "$p" 2>/dev/null) | { read -r d _rest && printf '%s' "$d"; }"#
 }
 
-pub(crate) fn build_stat_command(abs_path: &str) -> String {
+fn build_stat_command(abs_path: &str) -> String {
     let quoted = shell_single_quote(abs_path);
     let sha_expr = portable_sha256_expr();
     let script = format!(
@@ -646,32 +701,39 @@ pub(crate) fn build_stat_command(abs_path: &str) -> String {
     wrap_posix_sh(&script)
 }
 
-pub(crate) fn build_read_command(
-    abs_path: &str,
-    max_bytes_plus_one: usize,
-    reject_symlinks: bool,
-) -> String {
+fn build_read_command(abs_path: &str, max_bytes_plus_one: usize, reject_symlinks: bool) -> String {
     let quoted = shell_single_quote(abs_path);
     let symlink_guard = if reject_symlinks {
         format!("if [ -L \"$p\" ]; then readlink -- \"$p\" 2>/dev/null; exit {EXIT_SYMLINK}; fi; ")
     } else {
         String::new()
     };
+    // POSIX sh (e.g. dash) lacks `set -o pipefail`, so capture `head`'s exit code via FD 4 while
+    // forwarding base64 output on FD 3, and require BOTH `head` and the encoder to exit 0.
     let script = format!(
         "p={quoted}; {symlink_guard}\
          if [ ! -e \"$p\" ] && [ ! -L \"$p\" ]; then exit {EXIT_MISSING}; fi; \
          if [ -d \"$p\" ]; then exit {EXIT_DIRECTORY}; fi; \
          if [ ! -f \"$p\" ]; then exit {EXIT_SPECIAL}; fi; \
-         head -c {max_bytes_plus_one} -- \"$p\" | (base64 2>/dev/null || openssl base64)"
+         exec 3>&1; \
+         hrc=$( ( ( head -c {max_bytes_plus_one} -- \"$p\"; printf '%d' \"$?\" >&4 ) | ( \
+         if command -v base64 >/dev/null 2>&1; then base64 >&3; \
+         elif command -v openssl >/dev/null 2>&1; then openssl base64 >&3; \
+         else exit 127; fi ) ) 4>&1 ); \
+         brc=$?; \
+         exec 3>&-; \
+         [ \"$hrc\" = \"0\" ] && [ \"$brc\" = \"0\" ] || exit 1"
     );
     wrap_posix_sh(&script)
 }
 
-pub(crate) fn build_write_command(abs_path: &str, nonce: &str) -> String {
+fn build_write_command(abs_path: &str, nonce: &str) -> String {
     let quoted = shell_single_quote(abs_path);
     let tmp_quoted = shell_single_quote(&format!("{abs_path}.oms-tmp.{nonce}"));
     let script = format!(
         "p={quoted}; t={tmp_quoted}; trap 'rm -f -- \"$t\"' 0; \
+         if [ -d \"$p\" ]; then exit {EXIT_DIRECTORY}; fi; \
+         if [ -e \"$p\" ] && [ ! -L \"$p\" ] && [ ! -f \"$p\" ]; then exit {EXIT_SPECIAL}; fi; \
          umask 077; \
          mkdir -p -- \"$(dirname -- \"$t\")\" && \
          cat > \"$t\" && {{ \
@@ -684,26 +746,34 @@ pub(crate) fn build_write_command(abs_path: &str, nonce: &str) -> String {
     wrap_posix_sh(&script)
 }
 
-pub(crate) fn build_cas_edit_command(abs_path: &str, nonce: &str, expected_hex: &str) -> String {
+fn build_cas_edit_command(abs_path: &str, nonce: &str, expected_hex: &str) -> String {
     let quoted = shell_single_quote(abs_path);
     let tmp_quoted = shell_single_quote(&format!("{abs_path}.oms-tmp.{nonce}"));
     let expected_quoted = shell_single_quote(expected_hex);
     let sha_expr = portable_sha256_expr();
+    // Validate target type/existence BEFORE staging into the parent directory so missing paths,
+    // missing parents, or symlinks/directories in read-only dirs return NotFound/InvalidArgument
+    // instead of a generic Transport error, then re-verify after staging against TOCTOU swaps.
     let script = format!(
         "p={quoted}; t={tmp_quoted}; trap 'rm -f -- \"$t\"' 0; \
+         if [ -L \"$p\" ]; then readlink -- \"$p\" 2>/dev/null; exit {EXIT_SYMLINK}; fi; \
+         if [ ! -e \"$p\" ]; then exit {EXIT_MISSING}; fi; \
+         if [ -d \"$p\" ]; then exit {EXIT_DIRECTORY}; fi; \
+         if [ ! -f \"$p\" ]; then exit {EXIT_SPECIAL}; fi; \
          umask 077; cat > \"$t\" || exit 1; \
          if [ -L \"$p\" ]; then readlink -- \"$p\" 2>/dev/null; exit {EXIT_SYMLINK}; fi; \
          if [ ! -e \"$p\" ]; then exit {EXIT_MISSING}; fi; \
          if [ -d \"$p\" ]; then exit {EXIT_DIRECTORY}; fi; \
          if [ ! -f \"$p\" ]; then exit {EXIT_SPECIAL}; fi; \
          h=$({sha_expr}) || exit 1; \
+         if [ -z \"$h\" ]; then exit 1; fi; \
          if [ \"$h\" != {expected_quoted} ]; then printf '%s\\n' \"$h\"; exit {EXIT_CAS_MISMATCH}; fi; \
          cat \"$t\" > \"$p\""
     );
     wrap_posix_sh(&script)
 }
 
-pub(crate) fn build_list_dir_command(abs_path: &str) -> String {
+fn build_list_dir_command(abs_path: &str) -> String {
     let quoted = shell_single_quote(abs_path);
     let script = format!(
         "p={quoted}; \

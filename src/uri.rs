@@ -35,6 +35,9 @@ pub struct ResolvedSshLocation {
     pub endpoint: SshEndpoint,
     pub remote_path: String,
     pub home_relative: bool,
+    /// Optional validated `ProxyJump` hops resolved from `~/.ssh/config`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proxy_jump: Vec<SshEndpoint>,
 }
 
 fn percent_decode(input: &str) -> Result<String, SshError> {
@@ -311,21 +314,26 @@ pub fn resolve_ssh_uri(
             .get(&parsed.raw_authority)
             .or_else(|| open_sessions.get(&parsed.host_or_session))
         {
+            let proxy_jump =
+                resolve_open_session_proxy_jump(ssh_config, &parsed.host_or_session, ep)?;
             return Ok(ResolvedSshLocation {
                 session_name: parsed.raw_authority.clone(),
                 endpoint: ep.clone(),
                 remote_path: parsed.remote_path,
                 home_relative: parsed.home_relative,
+                proxy_jump,
             });
         }
     } else if open_sessions.contains_key(&parsed.raw_authority) {
         // Exact match when the session's own default name is `user@host:port`.
         let ep = &open_sessions[&parsed.raw_authority];
+        let proxy_jump = resolve_open_session_proxy_jump(ssh_config, &parsed.host_or_session, ep)?;
         return Ok(ResolvedSshLocation {
             session_name: parsed.raw_authority.clone(),
             endpoint: ep.clone(),
             remote_path: parsed.remote_path,
             home_relative: parsed.home_relative,
+            proxy_jump,
         });
     } else if open_sessions.contains_key(&parsed.host_or_session) {
         return Err(SshError::InvalidArgument(format!(
@@ -335,7 +343,10 @@ pub fn resolve_ssh_uri(
     }
 
     // 2. Fall back to ~/.ssh/config resolution or literal host endpoint.
-    let cfg_resolved = ssh_config.map_or_default(|cfg| cfg.resolve(&parsed.host_or_session));
+    let cfg_resolved = match ssh_config {
+        Some(cfg) => cfg.resolve_checked(&parsed.host_or_session)?,
+        None => crate::ssh_config::ResolvedHostConfig::default(),
+    };
     let host = match cfg_resolved.hostname {
         Some(hostname) => validate_ssh_host(&hostname)?,
         None => parsed.host_or_session.clone(),
@@ -357,5 +368,25 @@ pub fn resolve_ssh_uri(
         },
         remote_path: parsed.remote_path,
         home_relative: parsed.home_relative,
+        proxy_jump: cfg_resolved.proxy_jump,
     })
+}
+
+fn resolve_open_session_proxy_jump(
+    ssh_config: Option<&SshConfigFile>,
+    session_alias: &str,
+    endpoint: &SshEndpoint,
+) -> Result<Vec<SshEndpoint>, SshError> {
+    let Some(cfg) = ssh_config else {
+        return Ok(Vec::new());
+    };
+    let by_alias = cfg.resolve_checked(session_alias)?;
+    let alias_matches_endpoint = by_alias
+        .hostname
+        .as_deref()
+        .is_none_or(|hn| hn.eq_ignore_ascii_case(&endpoint.host));
+    if alias_matches_endpoint && !by_alias.proxy_jump.is_empty() {
+        return Ok(by_alias.proxy_jump);
+    }
+    Ok(cfg.resolve_checked(&endpoint.host)?.proxy_jump)
 }

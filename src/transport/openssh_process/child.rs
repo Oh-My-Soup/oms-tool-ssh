@@ -10,11 +10,15 @@ use std::{
 
 use oms_confinement::{CaptureEnd, CapturedOutput, ConfinedChild, ProcessTree, capture_output};
 use oms_sdk::CancelSignal;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    task::JoinHandle,
+};
 
 use crate::{
-    credential_broker::EphemeralCredentialGuard, error::SshError, known_hosts::PresentedHostKey,
-    security::SshPortForward, transport::ssh_transport::SshExecOutcome,
+    auth::AuthMethod, credential_broker::EphemeralCredentialGuard, endpoint::SshEndpoint,
+    error::SshError, known_hosts::PresentedHostKey, security::SshPortForward,
+    transport::ssh_transport::SshExecOutcome,
 };
 
 /// Maximum stderr bytes drained when diagnosing a prematurely exited tunnel process.
@@ -64,11 +68,98 @@ impl SpawnedChild {
     pub(super) async fn kill_tree(&mut self) {
         match self {
             Self::CleanEnv(tree) => {
-                drop(tree.kill().await);
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort process-tree termination during teardown; child may have already exited"
+                )]
+                let _ = tree.kill().await;
             }
             Self::Confined(child) => {
-                drop(child.kill_tree().await);
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort confined process-tree termination during teardown; child may have already exited"
+                )]
+                let _ = child.kill_tree().await;
             }
+        }
+    }
+}
+
+/// Continuously drains stdout and stderr pipes of a long-lived dedicated `ssh -N` tunnel process
+/// so kernel pipe buffers can never fill and deadlock `write(2)` (while retaining up to
+/// [`MAX_TUNNEL_DIAGNOSTIC_BYTES`] of initial stderr for startup-failure diagnostics).
+pub(super) struct TunnelOutputDrains {
+    stdout_task: Option<JoinHandle<()>>,
+    stderr_task: Option<JoinHandle<String>>,
+}
+
+impl TunnelOutputDrains {
+    pub(super) fn spawn(child: &mut SpawnedChild) -> Self {
+        let stdout_task = child.take_stdout().map(|mut stdout| {
+            tokio::spawn(async move {
+                let mut sink = [0u8; 4096];
+                while matches!(stdout.read(&mut sink).await, Ok(read) if read > 0) {}
+            })
+        });
+        let stderr_task = child.take_stderr().map(|mut stderr| {
+            tokio::spawn(async move {
+                let mut captured = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(read) = stderr.read(&mut chunk).await {
+                    if read == 0 {
+                        break;
+                    }
+                    if captured.len() < MAX_TUNNEL_DIAGNOSTIC_BYTES {
+                        let remaining = MAX_TUNNEL_DIAGNOSTIC_BYTES.saturating_sub(captured.len());
+                        let take = read.min(remaining);
+                        if let Some(slice) = chunk.get(..take) {
+                            captured.extend_from_slice(slice);
+                        }
+                    }
+                }
+                String::from_utf8_lossy(&captured).trim().to_owned()
+            })
+        });
+        Self {
+            stdout_task,
+            stderr_task,
+        }
+    }
+
+    pub(super) fn abort(&mut self) {
+        if let Some(handle) = self.stdout_task.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.stderr_task.take() {
+            handle.abort();
+        }
+    }
+
+    pub(super) async fn collect_stderr_on_exit(&mut self) -> String {
+        if let Some(handle) = self.stdout_task.take() {
+            handle.abort();
+        }
+        let Some(mut stderr_handle) = self.stderr_task.take() else {
+            return String::new();
+        };
+        match tokio::time::timeout(Duration::from_millis(200), &mut stderr_handle).await {
+            Ok(Ok(text)) => text,
+            Ok(Err(_)) => String::new(),
+            Err(_) => {
+                stderr_handle.abort();
+                String::new()
+            }
+        }
+    }
+}
+
+impl Drop for TunnelOutputDrains {
+    fn drop(&mut self) {
+        if let Some(handle) = self.stdout_task.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.stderr_task.take() {
+            handle.abort();
         }
     }
 }
@@ -80,10 +171,13 @@ pub(super) enum TunnelKind {
     DedicatedProcess {
         child: Box<SpawnedChild>,
         credential_guard: Option<EphemeralCredentialGuard>,
+        output_drains: TunnelOutputDrains,
     },
 }
 
 pub(super) struct ActiveTunnel {
+    pub(super) endpoint: SshEndpoint,
+    pub(super) auth: AuthMethod,
     pub(super) forward: SshPortForward,
     pub(super) kind: TunnelKind,
 }
@@ -132,8 +226,16 @@ pub(super) async fn capture_with_optional_stdin<C: AsMut<ProcessTree>>(
     tokio::pin!(capture_fut);
 
     let write_fut = async move {
-        drop(stdin.write_all(stdin_bytes).await);
-        drop(stdin.shutdown().await);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort stdin delivery; child may close stdin or exit early before reading all bytes"
+        )]
+        let _ = stdin.write_all(stdin_bytes).await;
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort EOF signaling on child stdin pipe after write"
+        )]
+        let _ = stdin.shutdown().await;
         drop(stdin);
     };
     tokio::pin!(write_fut);
@@ -143,16 +245,6 @@ pub(super) async fn capture_with_optional_stdin<C: AsMut<ProcessTree>>(
         res = &mut capture_fut => res,
         () = &mut write_fut => capture_fut.await,
     }
-}
-
-pub(super) async fn drain_bounded_stderr(stderr: Option<tokio::process::ChildStderr>) -> String {
-    let Some(err_pipe) = stderr else {
-        return String::new();
-    };
-    let mut buf = Vec::new();
-    let mut limited = err_pipe.take(MAX_TUNNEL_DIAGNOSTIC_BYTES as u64);
-    drop(tokio::time::timeout(Duration::from_millis(200), limited.read_to_end(&mut buf)).await);
-    String::from_utf8_lossy(&buf).trim().to_owned()
 }
 
 pub(super) fn exec_outcome(

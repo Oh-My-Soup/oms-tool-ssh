@@ -105,7 +105,7 @@ impl SshTool {
             session_name,
             auth,
             forwards: initial_forwards,
-            proxy_jump: _,
+            proxy_jump,
         } = target;
 
         // Re-check session-name conflict under the host lock before contacting the remote host.
@@ -124,7 +124,10 @@ impl SshTool {
         // 3. Mandatory `known_hosts` SHA-256 fingerprint verification (MITM fail-closed!).
         let verified_fingerprint = self.verify_endpoint_host_key(&endpoint).await?;
 
-        // 4. Open connection & probe remote OS/shell (`linux/bash`, `windows/bash (compat)`, etc.).
+        // 4. Bind validated ProxyJump hops (when configured) and open connection & probe remote OS/shell.
+        if self.config.ssh_config.is_some() || !proxy_jump.is_empty() {
+            self.config.transport.set_proxy_jump(&endpoint, &proxy_jump);
+        }
         let key = host_key(&endpoint);
         let was_connected = {
             let mut state = self.lock_state();
@@ -132,7 +135,7 @@ impl SshTool {
             state.connected_hosts.insert(key.clone());
             already
         };
-        let mut cleanup = PendingCleanupGuard::new(&self.state, &endpoint, true);
+        let mut cleanup = PendingCleanupGuard::new(&self.state, &endpoint, &auth, true);
 
         let host_info = match self
             .config
@@ -167,6 +170,7 @@ impl SshTool {
         self.start_forwards_locked(
             host_guard,
             &endpoint,
+            &auth,
             &active_forwards,
             &initial_forwards,
             &mut cleanup,
@@ -190,6 +194,7 @@ impl SshTool {
                         name: session_name.clone(),
                         endpoint: endpoint.clone(),
                         auth,
+                        proxy_jump,
                         host_info: Some(host_info),
                         forwards: Vec::new(),
                         verified_fingerprint,
@@ -240,7 +245,7 @@ impl SshTool {
                     "no open SSH session named `{name}`"
                 )));
             };
-            state.queue_cleanup(&record.endpoint, &record.forwards, true);
+            state.queue_cleanup(&record.endpoint, &record.auth, &record.forwards, true);
             record.endpoint
         };
 

@@ -312,6 +312,7 @@ dependencies = [
  "hmac",
  "oms-confinement",
  "oms-contracts",
+ "oms-platform-user",
  "oms-sdk",
  "oms-wire",
  "serde",

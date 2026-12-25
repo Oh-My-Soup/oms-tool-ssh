@@ -12,7 +12,7 @@ use std::{
 use oms_sdk::is_bidi_control;
 use sha2::{Digest as _, Sha256};
 
-use super::PersistentShellLimits;
+use super::{MAX_PERSISTENT_SHELL_COMMAND_BYTES, PersistentShellLimits};
 use crate::error::SshError;
 
 static FRAME_NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -62,6 +62,12 @@ pub fn build_framed_shell_packet(
         return Err(SshError::InvalidArgument(
             "persistent remote shell command must not be empty".to_owned(),
         ));
+    }
+    if command.len() > MAX_PERSISTENT_SHELL_COMMAND_BYTES {
+        return Err(SshError::InvalidArgument(format!(
+            "persistent remote shell command ({} bytes) exceeds limit of {MAX_PERSISTENT_SHELL_COMMAND_BYTES} bytes",
+            command.len()
+        )));
     }
     if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(SshError::InvalidArgument(

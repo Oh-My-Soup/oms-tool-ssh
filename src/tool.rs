@@ -233,12 +233,11 @@ impl SshTool {
             }
         }
 
-        // Resolve host alias via ~/.ssh/config if configured.
-        let cfg_resolved = self
-            .config
-            .ssh_config
-            .as_ref()
-            .map_or_default(|cfg| cfg.resolve(&dest.host));
+        // Resolve host alias via ~/.ssh/config if configured (fail closed on cycles or invalid % tokens).
+        let cfg_resolved = match &self.config.ssh_config {
+            Some(cfg) => cfg.resolve_checked(&dest.host)?,
+            None => crate::ssh_config::ResolvedHostConfig::default(),
+        };
 
         let resolved_hostname = match cfg_resolved.hostname {
             Some(hn) => validate_ssh_host(&hn)?,
@@ -328,7 +327,7 @@ impl SshTool {
                     .unwrap_or_default(),
             )?,
         };
-        let (endpoint, auth) = self.open_session(&session_name)?;
+        let (endpoint, auth, proxy_jump) = self.open_session_with_proxy_jump(&session_name)?;
         let forwards = if input.op == SshOp::Forward {
             collect_requested_forwards(input)?
         } else {
@@ -339,7 +338,7 @@ impl SshTool {
             session_name,
             auth,
             forwards,
-            proxy_jump: Vec::new(),
+            proxy_jump,
         }))
     }
 }

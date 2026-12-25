@@ -40,6 +40,10 @@ const MUX_TEMP_SUFFIX_BYTES: usize = 17;
 /// Length of a generated socket basename (`m-` + 16 lowercase hex chars + `.sock`).
 const SOCKET_BASENAME_BYTES: usize = 2 + 16 + 5;
 
+/// Short prefix for ephemeral `ControlMaster` socket directories (keeps paths well inside macOS's
+/// 104-byte `sun_path` budget).
+const EPHEMERAL_DIR_PREFIX: &str = "ocm-";
+
 static SALT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Returns `true` on platforms where OpenSSH supports Unix-domain `ControlMaster` multiplexing.
@@ -158,7 +162,17 @@ pub struct ControlMasterSnapshot {
     pub forward_count: usize,
 }
 
-type MasterKey = (String, u16);
+/// Credential- and user-isolated map key for tracked `ControlMaster` entries.
+///
+/// Stores only a SHA-256 digest of any opaque `SecretHandleId` (never raw handle text).
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct MasterKey {
+    host: String,
+    port: u16,
+    username: Option<String>,
+    auth_kind: &'static str,
+    auth_handle_digest: Option<[u8; 32]>,
+}
 
 #[derive(Default)]
 struct ManagerState {
@@ -219,15 +233,12 @@ impl ControlMasterManager {
 
     /// Create a [`ControlMasterManager`] backed by an owned ephemeral `0700` temporary directory
     /// that is cleaned up automatically on [`Drop`].
+    ///
+    /// Automatically selects a short base directory (falling back to `/tmp` on Unix when
+    /// `std::env::temp_dir()` would exceed the platform `sun_path` limit, e.g. macOS
+    /// `/var/folders/.../T/`).
     pub fn ephemeral(persist_secs: u64) -> Result<Self, SshError> {
-        let tempdir = tempfile::Builder::new()
-            .prefix("oms-ssh-cm-")
-            .tempdir()
-            .map_err(|error| {
-                SshError::Transport(format!(
-                    "failed creating ephemeral ControlMaster socket dir: {error}"
-                ))
-            })?;
+        let tempdir = create_ephemeral_socket_dir()?;
         let config = ControlMasterConfig::new(tempdir.path()).with_persist_secs(persist_secs);
         let mut manager = Self::new(config)?;
         manager.owned_tempdir = Some(tempdir);
@@ -272,14 +283,22 @@ impl ControlMasterManager {
         hasher.update([0]);
         hasher.update(endpoint.port.to_be_bytes());
         hasher.update([0]);
-        if let Some(user) = &endpoint.username {
-            hasher.update(user.as_bytes());
+        match &endpoint.username {
+            Some(user) => {
+                hasher.update([1]);
+                hasher.update(user.as_bytes());
+            }
+            None => hasher.update([0]),
         }
         hasher.update([0]);
         hasher.update(auth.public_kind().as_bytes());
         hasher.update([0]);
-        if let Some(handle) = auth.secret_handle() {
-            hasher.update(handle.as_str().as_bytes());
+        match auth.secret_handle() {
+            Some(handle) => {
+                hasher.update([1]);
+                hasher.update(handle.as_str().as_bytes());
+            }
+            None => hasher.update([0]),
         }
         let digest = hasher.finalize();
         let short_hex = hex::encode(digest.get(..8).unwrap_or_default());
@@ -295,6 +314,9 @@ impl ControlMasterManager {
     }
 
     /// Register or refresh an active `ControlMaster` entry for `(endpoint, auth)`.
+    ///
+    /// Refreshing an already-registered `(endpoint, auth)` updates its TTL and last-used timestamp
+    /// without resetting `active_forwards` or disturbing sibling users/credentials on the same host.
     pub fn register_master(
         &self,
         endpoint: &SshEndpoint,
@@ -310,24 +332,44 @@ impl ControlMasterManager {
         auth: &AuthMethod,
         now: Instant,
     ) -> Result<ControlMasterEntry, SshError> {
+        self.reserve_or_refresh_master_at(endpoint, auth, now)
+            .map(|(entry, _)| entry)
+    }
+
+    /// Reserve capacity for or refresh `(endpoint, auth)`, returning `(entry, newly_inserted)`.
+    pub(crate) fn reserve_or_refresh_master(
+        &self,
+        endpoint: &SshEndpoint,
+        auth: &AuthMethod,
+    ) -> Result<(ControlMasterEntry, bool), SshError> {
+        self.reserve_or_refresh_master_at(endpoint, auth, Instant::now())
+    }
+
+    fn reserve_or_refresh_master_at(
+        &self,
+        endpoint: &SshEndpoint,
+        auth: &AuthMethod,
+        now: Instant,
+    ) -> Result<(ControlMasterEntry, bool), SshError> {
         let socket_path = self.socket_path_for(endpoint, auth)?;
-        let key = master_key(endpoint);
+        let key = master_key(endpoint, auth);
         let mut state = self.lock_state();
 
         // Opportunistically reclaim expired entries before enforcing `max_masters`.
         prune_expired_locked(&mut state, now);
 
-        if !state.masters.contains_key(&key) && state.masters.len() >= self.config.max_masters {
+        if let Some(existing) = state.masters.get_mut(&key) {
+            existing.endpoint = endpoint.clone();
+            existing.persist_ttl = Duration::from_secs(self.config.persist_secs);
+            existing.last_used_at = now;
+            return Ok((existing.clone(), false));
+        }
+
+        if state.masters.len() >= self.config.max_masters {
             return Err(SshError::CapabilityDenied(format!(
                 "ControlMaster capacity reached ({} active masters)",
                 self.config.max_masters
             )));
-        }
-
-        if let Some(existing) = state.masters.get(&key) {
-            if existing.socket_path != socket_path {
-                remove_socket_file(&existing.socket_path);
-            }
         }
 
         let entry = ControlMasterEntry {
@@ -339,21 +381,26 @@ impl ControlMasterManager {
             active_forwards: Vec::new(),
         };
         state.masters.insert(key, entry.clone());
-        Ok(entry)
+        Ok((entry, true))
     }
 
-    /// Look up the active (non-expired) `ControlMaster` entry for `endpoint`.
-    pub fn master_for(&self, endpoint: &SshEndpoint) -> Option<ControlMasterEntry> {
-        self.master_for_at(endpoint, Instant::now())
+    /// Look up the active (non-expired) `ControlMaster` entry for `(endpoint, auth)`.
+    pub fn master_for(
+        &self,
+        endpoint: &SshEndpoint,
+        auth: &AuthMethod,
+    ) -> Option<ControlMasterEntry> {
+        self.master_for_at(endpoint, auth, Instant::now())
     }
 
     /// Like [`Self::master_for`] using an explicit `now` timestamp.
     pub fn master_for_at(
         &self,
         endpoint: &SshEndpoint,
+        auth: &AuthMethod,
         now: Instant,
     ) -> Option<ControlMasterEntry> {
-        let key = master_key(endpoint);
+        let key = master_key(endpoint, auth);
         let mut state = self.lock_state();
         let expired = state
             .masters
@@ -370,9 +417,14 @@ impl ControlMasterManager {
         Some(entry.clone())
     }
 
-    /// Record a port forward hosted by the active `ControlMaster` for `endpoint`.
-    pub fn record_forward(&self, endpoint: &SshEndpoint, forward: &SshPortForward) {
-        let key = master_key(endpoint);
+    /// Record a port forward hosted by the active `ControlMaster` for `(endpoint, auth)`.
+    pub fn record_forward(
+        &self,
+        endpoint: &SshEndpoint,
+        auth: &AuthMethod,
+        forward: &SshPortForward,
+    ) {
+        let key = master_key(endpoint, auth);
         let mut state = self.lock_state();
         if let Some(entry) = state.masters.get_mut(&key) {
             entry.last_used_at = Instant::now();
@@ -382,20 +434,65 @@ impl ControlMasterManager {
         }
     }
 
-    /// Remove a port forward record from the active `ControlMaster` for `endpoint`.
-    pub fn remove_forward(&self, endpoint: &SshEndpoint, forward: &SshPortForward) {
-        let key = master_key(endpoint);
+    /// Remove a port forward record from the active `ControlMaster` for `(endpoint, auth)`.
+    pub fn remove_forward(
+        &self,
+        endpoint: &SshEndpoint,
+        auth: &AuthMethod,
+        forward: &SshPortForward,
+    ) {
+        let key = master_key(endpoint, auth);
         let mut state = self.lock_state();
         if let Some(entry) = state.masters.get_mut(&key) {
             entry.active_forwards.retain(|active| active != forward);
         }
     }
 
-    /// Deterministically remove the `ControlMaster` entry for `endpoint` and unlink its socket.
-    pub fn remove_master(&self, endpoint: &SshEndpoint) -> Option<ControlMasterEntry> {
-        let key = master_key(endpoint);
+    /// Deterministically remove the `ControlMaster` entry for `(endpoint, auth)` and unlink its
+    /// socket.
+    pub fn remove_master(
+        &self,
+        endpoint: &SshEndpoint,
+        auth: &AuthMethod,
+    ) -> Option<ControlMasterEntry> {
+        let key = master_key(endpoint, auth);
         let removed = self.lock_state().masters.remove(&key);
         if let Some(entry) = &removed {
+            remove_socket_file(&entry.socket_path);
+        }
+        removed
+    }
+
+    /// Return all tracked `ControlMaster` entries matching `(host, port)` across all usernames and
+    /// credentials (for host-wide teardown).
+    pub fn masters_for_host(&self, host: &str, port: u16) -> Vec<ControlMasterEntry> {
+        let host_lower = host.to_ascii_lowercase();
+        self.lock_state()
+            .masters
+            .iter()
+            .filter(|(key, _)| key.host == host_lower && key.port == port)
+            .map(|(_, entry)| entry.clone())
+            .collect()
+    }
+
+    /// Deterministically remove and unlink every `ControlMaster` entry matching `(host, port)`.
+    pub fn remove_masters_for_host(&self, host: &str, port: u16) -> Vec<ControlMasterEntry> {
+        let host_lower = host.to_ascii_lowercase();
+        let mut state = self.lock_state();
+        let keys: Vec<MasterKey> = state
+            .masters
+            .keys()
+            .filter(|key| key.host == host_lower && key.port == port)
+            .cloned()
+            .collect();
+        let mut removed = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(entry) = state.masters.remove(&key) {
+                removed.push(entry);
+            }
+        }
+        drop(state);
+        for entry in &removed {
             remove_socket_file(&entry.socket_path);
         }
         removed
@@ -448,8 +545,72 @@ impl Drop for ControlMasterManager {
     }
 }
 
-fn master_key(endpoint: &SshEndpoint) -> MasterKey {
-    (endpoint.host.to_ascii_lowercase(), endpoint.port)
+fn master_key(endpoint: &SshEndpoint, auth: &AuthMethod) -> MasterKey {
+    let auth_handle_digest = auth
+        .secret_handle()
+        .map(|handle| Sha256::digest(handle.as_str().as_bytes()).into());
+    MasterKey {
+        host: endpoint.host.to_ascii_lowercase(),
+        port: endpoint.port,
+        username: endpoint.username.clone(),
+        auth_kind: auth.public_kind(),
+        auth_handle_digest,
+    }
+}
+
+/// Extra bytes to reserve on macOS because `/var/...` temp paths canonicalize under `/private/var/...`.
+const MACOS_PRIVATE_PREFIX_MARGIN: usize = 8;
+
+fn select_ephemeral_base_dir(temp_dir: &Path, is_macos: bool) -> PathBuf {
+    let probe_socket = temp_dir
+        .join(format!("{EPHEMERAL_DIR_PREFIX}000000"))
+        .join(format!("m-{}.sock", "0".repeat(16)));
+    let fits_with_margin = if is_macos {
+        let already_private = temp_dir.starts_with("/private/");
+        let margin = if already_private {
+            0
+        } else {
+            MACOS_PRIVATE_PREFIX_MARGIN
+        };
+        probe_socket
+            .as_os_str()
+            .len()
+            .checked_add(MUX_TEMP_SUFFIX_BYTES)
+            .and_then(|total| total.checked_add(margin))
+            .is_some_and(|total| total < 104)
+    } else {
+        control_path_fits_sun_path(&probe_socket, false)
+    };
+    if fits_with_margin {
+        return temp_dir.to_path_buf();
+    }
+    PathBuf::from("/tmp")
+}
+
+fn create_ephemeral_socket_dir() -> Result<TempDir, SshError> {
+    if supports_control_master() {
+        let preferred_base =
+            select_ephemeral_base_dir(&std::env::temp_dir(), cfg!(target_os = "macos"));
+        if preferred_base.is_dir() {
+            return tempfile::Builder::new()
+                .prefix(EPHEMERAL_DIR_PREFIX)
+                .tempdir_in(&preferred_base)
+                .map_err(|error| {
+                    SshError::Transport(format!(
+                        "failed creating ephemeral ControlMaster socket dir in `{}`: {error}",
+                        preferred_base.display()
+                    ))
+                });
+        }
+    }
+    tempfile::Builder::new()
+        .prefix(EPHEMERAL_DIR_PREFIX)
+        .tempdir()
+        .map_err(|error| {
+            SshError::Transport(format!(
+                "failed creating ephemeral ControlMaster socket dir: {error}"
+            ))
+        })
 }
 
 fn prune_expired_locked(state: &mut ManagerState, now: Instant) -> Vec<ControlMasterEntry> {
@@ -472,7 +633,11 @@ fn prune_expired_locked(state: &mut ManagerState, now: Instant) -> Vec<ControlMa
 fn remove_socket_file(path: &Path) {
     if let Ok(meta) = fs::symlink_metadata(path) {
         if !meta.is_dir() {
-            drop(fs::remove_file(path));
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort socket unlink during cleanup/Drop; file may already be removed by ssh"
+            )]
+            let _ = fs::remove_file(path);
         }
     }
 }
@@ -607,9 +772,39 @@ fn generate_manager_salt() -> [u8; 16] {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use oms_contracts::SecretHandleId;
 
     use super::*;
+
+    #[test]
+    fn ephemeral_base_dir_falls_back_to_short_tmp_when_macos_temp_dir_exceeds_sun_path() {
+        let macos_temp = Path::new("/var/folders/ab/0123456789abcdefghijklmnopqrst/T/");
+        assert_eq!(
+            select_ephemeral_base_dir(macos_temp, true),
+            PathBuf::from("/tmp")
+        );
+        let chosen_probe = select_ephemeral_base_dir(macos_temp, true)
+            .join(format!("{EPHEMERAL_DIR_PREFIX}123456"))
+            .join(format!("m-{}.sock", "0".repeat(16)));
+        assert!(
+            control_path_fits_sun_path(&chosen_probe, true),
+            "chosen fallback `{}` must fit macOS 104-byte sun_path budget",
+            chosen_probe.display()
+        );
+
+        // Short temp directories keep using the configured temp_dir; deep Linux TMPDIR falls back.
+        let short_temp = Path::new("/tmp");
+        assert_eq!(select_ephemeral_base_dir(short_temp, true), short_temp);
+        assert_eq!(select_ephemeral_base_dir(short_temp, false), short_temp);
+        let private_tmp = Path::new("/private/tmp");
+        assert_eq!(select_ephemeral_base_dir(private_tmp, true), private_tmp);
+        let deep_linux_tmp = PathBuf::from(format!("/{}", "x".repeat(65)));
+        assert_eq!(
+            select_ephemeral_base_dir(&deep_linux_tmp, false),
+            PathBuf::from("/tmp")
+        );
+    }
 
     #[test]
     fn control_path_sun_path_budget_respects_macos_and_linux_limits() {
@@ -681,16 +876,62 @@ mod tests {
         );
 
         let now = Instant::now();
+        let auth_one = AuthMethod::KeyHandle(key_handle);
+        let auth_two = AuthMethod::KeyHandle(SecretHandleId::new("sec_handle_2").unwrap());
         let entry = manager
-            .register_master_at(&ep, &AuthMethod::KeyHandle(key_handle), now)
+            .register_master_at(&ep, &auth_one, now)
             .expect("register master");
         fs::write(&entry.socket_path, b"placeholder").expect("create dummy socket file");
         assert!(entry.socket_path.exists());
         assert_eq!(manager.list_active_masters().len(), 1);
 
+        // Distinct user or distinct credential on the SAME (host, port) MUST stay isolated and
+        // MUST NOT hijack or unlink the sibling socket!
+        let other_user_ep = SshEndpoint {
+            username: Some("auditor".to_owned()),
+            ..ep.clone()
+        };
+        assert!(manager.master_for_at(&ep, &auth_two, now).is_none());
+        assert!(
+            manager
+                .master_for_at(&other_user_ep, &auth_one, now)
+                .is_none()
+        );
+        let sibling_entry = manager
+            .register_master_at(&ep, &auth_two, now)
+            .expect("sibling auth registers independently");
+        assert_ne!(sibling_entry.socket_path, entry.socket_path);
+        assert!(
+            entry.socket_path.exists(),
+            "registering sibling credential must never unlink original master socket"
+        );
+        let other_user_entry = manager
+            .register_master_at(&other_user_ep, &auth_one, now)
+            .expect("sibling user registers independently");
+        assert_ne!(other_user_entry.socket_path, entry.socket_path);
+        assert_eq!(manager.list_active_masters().len(), 3);
+
+        // Re-registering the same (endpoint, auth) refreshes TTL WITHOUT wiping active_forwards!
+        let fwd = crate::security::parse_port_forward_str(
+            "L:18080:127.0.0.1:80",
+            crate::security::SshForwardType::Local,
+        )
+        .expect("forward");
+        manager.record_forward(&ep, &auth_one, &fwd);
+        let refreshed = manager
+            .register_master_at(&ep, &auth_one, now + Duration::from_secs(5))
+            .expect("re-register preserves forwards");
+        assert_eq!(refreshed.active_forwards, vec![fwd]);
+        assert!(manager.remove_master(&ep, &auth_two).is_some());
+        assert!(manager.remove_master(&other_user_ep, &auth_one).is_some());
+
         // Before TTL expires, master stays active.
         let before_expiry = now + Duration::from_secs(15);
-        assert!(manager.master_for_at(&ep, before_expiry).is_some());
+        assert!(
+            manager
+                .master_for_at(&ep, &auth_one, before_expiry)
+                .is_some()
+        );
 
         // Past TTL, cleanup_expired_at removes entry AND unlinks socket file deterministically.
         let after_expiry = before_expiry + Duration::from_secs(31);

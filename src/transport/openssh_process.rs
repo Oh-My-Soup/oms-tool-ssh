@@ -4,6 +4,7 @@
 //! stdin transfers.
 
 mod child;
+mod transport_impl;
 mod tunnels;
 
 use std::{
@@ -14,15 +15,14 @@ use std::{
     time::Duration,
 };
 
-use async_trait::async_trait;
 use oms_confinement::{
     CHILD_LOCALE, ConfinementPolicy, StdioConfig, spawn_clean_env, spawn_confined_with_stdio,
 };
 use oms_sdk::CancelSignal;
 
 use self::child::{
-    ActiveTunnel, ExtraConfinementAccess, MAX_TUNNEL_DIAGNOSTIC_BYTES, SpawnedChild,
-    capture_with_optional_stdin, exec_outcome, parse_keyscan_output,
+    ActiveTunnel, ExtraConfinementAccess, SpawnedChild, capture_with_optional_stdin, exec_outcome,
+    parse_keyscan_output,
 };
 pub(crate) use self::child::{SpawnedShellProcess, SpawnedShellProcessChild};
 use super::{
@@ -30,15 +30,14 @@ use super::{
     openssh_command::{
         BuiltOpenSshCommand, ControlMasterArgMode, OpenSshCommandBuilder, OpenSshCommandOptions,
     },
-    ssh_transport::{SshExecOutcome, SshTransport},
+    ssh_transport::SshExecOutcome,
 };
 use crate::{
     auth::AuthMethod,
-    control_master::{ControlCommand, ControlMasterManager},
+    control_master::ControlMasterManager,
     credential_broker::{EphemeralCredentialGuard, SshCredentialBroker},
     endpoint::SshEndpoint,
     error::SshError,
-    host_info::SshHostInfo,
     known_hosts::PresentedHostKey,
     security::{PortForwardPolicy, SshPortForward, validate_ssh_host},
 };
@@ -76,13 +75,17 @@ pub struct ConfinedOpenSshTransport {
     known_hosts_keys: Mutex<BTreeMap<(String, u16), PresentedHostKey>>,
     /// Keys from the last scan of each host.
     scanned_keys: Mutex<BTreeMap<(String, u16), ScannedKeys>>,
-    /// Cached authentication method bound on `open_connection` for subsequent `start_forward` calls.
-    host_auth: Mutex<BTreeMap<(String, u16), AuthMethod>>,
+    /// Cached authentication methods bound on `open_connection` keyed by `(host, port, username)`.
+    endpoint_auth: Mutex<BTreeMap<EndpointKey, Vec<AuthMethod>>>,
     /// Optional validated `ProxyJump` hop lists bound per target `(host, port)`.
     host_proxy_jumps: Mutex<BTreeMap<(String, u16), Vec<SshEndpoint>>>,
+    /// Optional validated `ProxyJump` hop lists bound per `(host, port, username)` via `SshTool`.
+    endpoint_proxy_jumps: Mutex<BTreeMap<EndpointKey, Vec<SshEndpoint>>>,
     /// Live port-forward tunnels tracked per host.
     active_tunnels: Mutex<BTreeMap<(String, u16), Vec<ActiveTunnel>>>,
 }
+
+type EndpointKey = (String, u16, Option<String>);
 
 struct ScannedKeys {
     keys: Vec<PresentedHostKey>,
@@ -93,6 +96,14 @@ struct ScannedKeys {
 
 fn host_id(endpoint: &SshEndpoint) -> (String, u16) {
     (endpoint.host.to_ascii_lowercase(), endpoint.port)
+}
+
+fn endpoint_key(endpoint: &SshEndpoint) -> EndpointKey {
+    (
+        endpoint.host.to_ascii_lowercase(),
+        endpoint.port,
+        endpoint.username.clone(),
+    )
 }
 
 impl ConfinedOpenSshTransport {
@@ -112,8 +123,9 @@ impl ConfinedOpenSshTransport {
             forward_startup_probe: DEFAULT_FORWARD_STARTUP_PROBE,
             known_hosts_keys: Mutex::new(BTreeMap::new()),
             scanned_keys: Mutex::new(BTreeMap::new()),
-            host_auth: Mutex::new(BTreeMap::new()),
+            endpoint_auth: Mutex::new(BTreeMap::new()),
             host_proxy_jumps: Mutex::new(BTreeMap::new()),
+            endpoint_proxy_jumps: Mutex::new(BTreeMap::new()),
             active_tunnels: Mutex::new(BTreeMap::new()),
         }
     }
@@ -143,7 +155,7 @@ impl ConfinedOpenSshTransport {
         self
     }
 
-    /// Configure the default [`PortForwardPolicy`] enforced by [`Self::start_forward`].
+    /// Configure the default [`PortForwardPolicy`] enforced by [`crate::SshTransport::start_forward`].
     pub fn with_forward_policy(mut self, policy: PortForwardPolicy) -> Self {
         self.forward_policy = policy;
         self
@@ -194,8 +206,8 @@ impl ConfinedOpenSshTransport {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn lock_host_auth(&self) -> MutexGuard<'_, BTreeMap<(String, u16), AuthMethod>> {
-        self.host_auth
+    fn lock_endpoint_auth(&self) -> MutexGuard<'_, BTreeMap<EndpointKey, Vec<AuthMethod>>> {
+        self.endpoint_auth
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
@@ -206,13 +218,39 @@ impl ConfinedOpenSshTransport {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn lock_endpoint_proxy_jumps(&self) -> MutexGuard<'_, BTreeMap<EndpointKey, Vec<SshEndpoint>>> {
+        self.endpoint_proxy_jumps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn lock_tunnels(&self) -> MutexGuard<'_, BTreeMap<(String, u16), Vec<ActiveTunnel>>> {
         self.active_tunnels
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub(super) fn resolve_endpoint_auth(
+        &self,
+        endpoint: &SshEndpoint,
+    ) -> Result<AuthMethod, SshError> {
+        let key = endpoint_key(endpoint);
+        let guard = self.lock_endpoint_auth();
+        match guard.get(&key).map(Vec::as_slice) {
+            None | Some([]) => Ok(AuthMethod::Agent),
+            Some([single]) => Ok(single.clone()),
+            Some(_) => Err(SshError::CapabilityDenied(format!(
+                "multiple distinct credentials are active for `{}`; pass AuthMethod explicitly via start_forward_with_auth",
+                endpoint.format_address()
+            ))),
+        }
+    }
+
     fn proxy_jump_for(&self, endpoint: &SshEndpoint) -> Vec<SshEndpoint> {
+        let ep_key = endpoint_key(endpoint);
+        if let Some(hops) = self.lock_endpoint_proxy_jumps().get(&ep_key) {
+            return hops.clone();
+        }
         self.lock_proxy_jumps()
             .get(&host_id(endpoint))
             .cloned()
@@ -266,6 +304,7 @@ impl ConfinedOpenSshTransport {
         credential_guard: Option<&'a EphemeralCredentialGuard>,
         askpass_program: Option<&'a Path>,
         control_socket_dir: Option<&'a Path>,
+        has_proxy_jump: bool,
     ) -> ExtraConfinementAccess<'a> {
         let mut extra = ExtraConfinementAccess::default();
         if let Some(guard) = credential_guard {
@@ -274,6 +313,13 @@ impl ConfinedOpenSshTransport {
         if let Some(program) = askpass_program {
             extra.executable_files.push(program);
             extra.allow_subprocess = true;
+        }
+        if has_proxy_jump {
+            // OpenSSH implements ProxyJump by spawning a child `ssh -W [host]:port <bastion>`.
+            extra.allow_subprocess = true;
+            if self.builder.ssh_program().exists() {
+                extra.executable_files.push(self.builder.ssh_program());
+            }
         }
         if let Some(socket_dir) = control_socket_dir {
             extra.read_write_dirs.push(socket_dir);
@@ -464,6 +510,7 @@ impl ConfinedOpenSshTransport {
             cred_guard.as_ref(),
             askpass_cfg.as_ref().map(|cfg| cfg.program.as_path()),
             None,
+            !proxy_jump.is_empty(),
         );
         let mut child = self.spawn_child(&built, StdioConfig::Piped, &extra)?;
         let stdin = child.take_stdin().ok_or_else(|| {
@@ -483,314 +530,28 @@ impl ConfinedOpenSshTransport {
     }
 }
 
-#[async_trait]
-impl SshTransport for ConfinedOpenSshTransport {
-    async fn fetch_host_key(&self, endpoint: &SshEndpoint) -> Result<PresentedHostKey, SshError> {
-        self.fetch_host_keys(endpoint)
-            .await?
-            .into_iter()
-            .next()
-            .ok_or_else(|| SshError::UnknownHostKey {
-                host: endpoint.host.clone(),
-                port: endpoint.port,
-            })
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    async fn fetch_host_keys(
-        &self,
-        endpoint: &SshEndpoint,
-    ) -> Result<Vec<PresentedHostKey>, SshError> {
-        let id = host_id(endpoint);
-        if let Some(key) = self.lock_host_keys().get(&id) {
-            return Ok(vec![key.clone()]);
-        }
-        let Some(program) = &self.keyscan_program else {
-            return Ok(Vec::new());
-        };
-        let known = self
-            .lock_scanned_keys()
-            .get(&id)
-            .filter(|scan| scan.connected)
-            .map(|scan| scan.keys.clone());
-        if let Some(keys) = known {
-            return Ok(keys);
-        }
-        let keys = self.scan_host_keys(program, endpoint).await?;
-        self.lock_scanned_keys().insert(
-            id,
-            ScannedKeys {
-                keys: keys.clone(),
-                connected: false,
-            },
+    #[test]
+    fn os_confined_extra_access_enables_subprocess_when_proxy_jump_is_present() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let kh_path = tmp.path().join("known_hosts");
+        let builder = OpenSshCommandBuilder::new("/usr/bin/ssh", &kh_path);
+        let transport =
+            ConfinedOpenSshTransport::new(builder, tmp.path(), OpenSshExecutionMode::OsConfined);
+
+        let without_jump = transport.build_extra_access(None, None, None, false);
+        assert!(
+            !without_jump.allow_subprocess,
+            "without askpass or ProxyJump, OsConfined must deny subprocesses"
         );
-        Ok(keys)
-    }
 
-    async fn open_connection(
-        &self,
-        endpoint: &SshEndpoint,
-        auth: &AuthMethod,
-        _compat: bool,
-    ) -> Result<SshHostInfo, SshError> {
-        let cred_guard = self.materialize_auth(endpoint, auth).await?;
-        let askpass_cfg = cred_guard
-            .as_ref()
-            .and_then(EphemeralCredentialGuard::askpass_config);
-        let proxy_jump = self.proxy_jump_for(endpoint);
-
-        let mux_socket = if let Some(manager) = &self.control_master {
-            if manager.is_enabled() {
-                Some((
-                    manager.socket_path_for(endpoint, auth)?,
-                    manager.persist_secs(),
-                    manager.socket_dir(),
-                ))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let control_master_mode = match &mux_socket {
-            Some((socket_path, persist_secs, _)) => ControlMasterArgMode::Auto {
-                socket_path: socket_path.as_path(),
-                persist_secs: *persist_secs,
-            },
-            None => ControlMasterArgMode::Disabled,
-        };
-
-        let options = OpenSshCommandOptions {
-            identity_file_from_broker: cred_guard
-                .as_ref()
-                .and_then(EphemeralCredentialGuard::identity_file_path),
-            askpass: askpass_cfg.as_ref(),
-            control_master: control_master_mode,
-            proxy_jump: &proxy_jump,
-            remote_command: Some("uname -s"),
-            ..OpenSshCommandOptions::default()
-        };
-        let built = self.builder.build_with_options(endpoint, auth, &options)?;
-        let extra = self.build_extra_access(
-            cred_guard.as_ref(),
-            askpass_cfg.as_ref().map(|cfg| cfg.program.as_path()),
-            mux_socket.as_ref().map(|(_, _, dir)| *dir),
+        let with_jump = transport.build_extra_access(None, None, None, true);
+        assert!(
+            with_jump.allow_subprocess,
+            "non-empty ProxyJump must enable allow_subprocess in OsConfined mode for ssh -W"
         );
-        let mut cancel = CancelSignal::never();
-        let outcome = self
-            .spawn_and_capture(
-                &built,
-                &[],
-                Duration::from_secs(15),
-                4096,
-                &mut cancel,
-                &extra,
-            )
-            .await?;
-        drop(cred_guard);
-
-        if outcome.exit_code != Some(0) {
-            return Err(SshError::Transport(format!(
-                "ssh probe failed (exit {:?}): {}",
-                outcome.exit_code,
-                outcome.stderr.trim()
-            )));
-        }
-
-        let id = host_id(endpoint);
-        if let Some(scan) = self.lock_scanned_keys().get_mut(&id) {
-            scan.connected = true;
-        }
-        self.lock_host_auth().insert(id, auth.clone());
-        if let Some(manager) = &self.control_master {
-            if manager.is_enabled() {
-                manager.register_master(endpoint, auth)?;
-            }
-        }
-
-        let os_lower = outcome.stdout.trim().to_ascii_lowercase();
-        let os = if os_lower.contains("darwin") {
-            "macos"
-        } else if os_lower.contains("windows") || os_lower.contains("mingw") {
-            "windows"
-        } else {
-            "linux"
-        };
-        Ok(SshHostInfo {
-            os: os.to_owned(),
-            shell: "bash".to_owned(),
-            compat_enabled: false,
-            compat_shell: None,
-        })
-    }
-
-    async fn start_forward(
-        &self,
-        endpoint: &SshEndpoint,
-        forward: &SshPortForward,
-    ) -> Result<(), SshError> {
-        self.start_forward_internal(endpoint, forward, self.forward_policy)
-            .await
-    }
-
-    async fn start_forward_with_policy(
-        &self,
-        endpoint: &SshEndpoint,
-        forward: &SshPortForward,
-        policy: PortForwardPolicy,
-    ) -> Result<(), SshError> {
-        self.start_forward_internal(endpoint, forward, policy).await
-    }
-
-    async fn stop_forward(
-        &self,
-        endpoint: &SshEndpoint,
-        forward: &SshPortForward,
-    ) -> Result<(), SshError> {
-        let id = host_id(endpoint);
-        let removed = {
-            let mut tunnels = self.lock_tunnels();
-            let mut found = None;
-            if let Some(list) = tunnels.get_mut(&id) {
-                if let Some(pos) = list.iter().position(|tunnel| tunnel.forward == *forward) {
-                    found = Some(list.remove(pos));
-                }
-                if list.is_empty() {
-                    tunnels.remove(&id);
-                }
-            }
-            found
-        };
-
-        if let Some(tunnel) = removed {
-            self.stop_tunnel(endpoint, tunnel).await;
-        }
-        Ok(())
-    }
-
-    async fn exec_command(
-        &self,
-        endpoint: &SshEndpoint,
-        auth: &AuthMethod,
-        command: &str,
-        timeout: Duration,
-        max_output_bytes: usize,
-        cancel: &mut CancelSignal,
-    ) -> Result<SshExecOutcome, SshError> {
-        self.exec_command_with_stdin(
-            endpoint,
-            auth,
-            command,
-            &[],
-            timeout,
-            max_output_bytes,
-            cancel,
-        )
-        .await
-    }
-
-    async fn exec_command_with_stdin(
-        &self,
-        endpoint: &SshEndpoint,
-        auth: &AuthMethod,
-        command: &str,
-        stdin: &[u8],
-        timeout: Duration,
-        max_output_bytes: usize,
-        cancel: &mut CancelSignal,
-    ) -> Result<SshExecOutcome, SshError> {
-        let cred_guard = self.materialize_auth(endpoint, auth).await?;
-        let askpass_cfg = cred_guard
-            .as_ref()
-            .and_then(EphemeralCredentialGuard::askpass_config);
-        let proxy_jump = self.proxy_jump_for(endpoint);
-
-        let mux_socket = if let Some(manager) = &self.control_master {
-            if manager.is_enabled() {
-                manager.master_for(endpoint).map(|entry| {
-                    (
-                        entry.socket_path,
-                        entry.persist_ttl.as_secs(),
-                        manager.socket_dir(),
-                    )
-                })
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let control_master_mode = match &mux_socket {
-            Some((socket_path, persist_secs, _)) => ControlMasterArgMode::Auto {
-                socket_path: socket_path.as_path(),
-                persist_secs: *persist_secs,
-            },
-            None => ControlMasterArgMode::Disabled,
-        };
-
-        let options = OpenSshCommandOptions {
-            identity_file_from_broker: cred_guard
-                .as_ref()
-                .and_then(EphemeralCredentialGuard::identity_file_path),
-            askpass: askpass_cfg.as_ref(),
-            control_master: control_master_mode,
-            proxy_jump: &proxy_jump,
-            remote_command: Some(command),
-            no_stdin: stdin.is_empty(),
-            ..OpenSshCommandOptions::default()
-        };
-        let built = self.builder.build_with_options(endpoint, auth, &options)?;
-        let extra = self.build_extra_access(
-            cred_guard.as_ref(),
-            askpass_cfg.as_ref().map(|cfg| cfg.program.as_path()),
-            mux_socket.as_ref().map(|(_, _, dir)| *dir),
-        );
-        let outcome = self
-            .spawn_and_capture(&built, stdin, timeout, max_output_bytes, cancel, &extra)
-            .await;
-        drop(cred_guard);
-        outcome
-    }
-
-    async fn close_connection(&self, endpoint: &SshEndpoint) -> Result<(), SshError> {
-        let id = host_id(endpoint);
-        let tunnels = self.lock_tunnels().remove(&id).unwrap_or_default();
-        for tunnel in tunnels {
-            self.stop_tunnel(endpoint, tunnel).await;
-        }
-
-        if let Some(manager) = &self.control_master {
-            if let Some(entry) = manager.master_for(endpoint) {
-                let options = OpenSshCommandOptions {
-                    control_master: ControlMasterArgMode::ControlOp {
-                        command: ControlCommand::Exit,
-                        socket_path: &entry.socket_path,
-                    },
-                    ..OpenSshCommandOptions::default()
-                };
-                if let Ok(built) =
-                    self.builder
-                        .build_with_options(endpoint, &AuthMethod::Agent, &options)
-                {
-                    let extra = self.build_extra_access(None, None, Some(manager.socket_dir()));
-                    let _exit_outcome = self
-                        .spawn_and_capture(
-                            &built,
-                            &[],
-                            Duration::from_secs(5),
-                            MAX_TUNNEL_DIAGNOSTIC_BYTES,
-                            &mut CancelSignal::never(),
-                            &extra,
-                        )
-                        .await;
-                }
-            }
-            drop(manager.remove_master(endpoint));
-        }
-
-        self.lock_host_auth().remove(&id);
-        self.lock_scanned_keys().remove(&id);
-        Ok(())
     }
 }

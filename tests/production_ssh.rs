@@ -18,12 +18,13 @@ use oms_tool_ssh::{
     ASKPASS_SECRET_FILE_ENV, AuthMethod, BrokeredPassword, BrokeredPrivateKey, ConfigTrustLevel,
     ConfinedOpenSshTransport, ControlCommand, ControlMasterArgMode, ControlMasterConfig,
     ControlMasterManager, EphemeralCredentialGuard, InMemorySshCredentialBroker, KnownHostsStore,
-    MAX_PROXY_JUMP_HOPS, MockSshTransport, OpenSshCommandBuilder, OpenSshCommandOptions,
-    OpenSshExecutionMode, PersistentRemoteShell, PersistentShellLimits, PersistentShellManager,
-    PortForwardPolicy, PosixRemoteShell, PresentedHostKey, RemoteFileKind, SSH_TOOL_ID,
-    SshConfigFile, SshCredentialBroker, SshEndpoint, SshError, SshFileTransfer,
-    SshFileTransferConfig, SshForwardType, SshHostInfo, SshTool, SshToolConfig, SshTransport,
-    TrampPath, TrampPathSyntax, build_framed_shell_packet, parse_port_forward_str,
+    MAX_PERSISTENT_SHELL_COMMAND_BYTES, MAX_PROXY_JUMP_HOPS, MockSshTransport,
+    OpenSshCommandBuilder, OpenSshCommandOptions, OpenSshExecutionMode, PersistentRemoteShell,
+    PersistentShellLimits, PersistentShellManager, PortForwardPolicy, PosixRemoteShell,
+    PresentedHostKey, RemoteFileKind, SSH_TOOL_ID, SshConfigFile, SshCredentialBroker, SshEndpoint,
+    SshError, SshFileTransfer, SshFileTransferConfig, SshForwardType, SshHostInfo, SshTool,
+    SshToolConfig, SshTransport, TrampPath, TrampPathSyntax, build_framed_shell_packet,
+    parse_port_forward_str,
 };
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
@@ -351,7 +352,7 @@ Host direct-box
     HostName 10.20.0.9
     ProxyJump none
 
-Host *
+Host * !bastion !edge.example.com
     ProxyJump bastion
 ";
     fs::write(&user_cfg_path, user_cfg_text).expect("write user ssh_config");
@@ -405,6 +406,20 @@ Host *
             .contains(&"-oProxyJump=jumpops@10.10.0.1:2201,sec@edge.example.com:2202".to_owned())
     );
     assert!(built.args.contains(&"-oProxyCommand=none".to_owned()));
+    let jump_pos = built
+        .args
+        .iter()
+        .position(|arg| arg.starts_with("-oProxyJump="))
+        .expect("-oProxyJump");
+    let proxy_cmd_pos = built
+        .args
+        .iter()
+        .position(|arg| arg == "-oProxyCommand=none")
+        .expect("-oProxyCommand=none");
+    assert!(
+        jump_pos < proxy_cmd_pos,
+        "ProxyJump must precede ProxyCommand=none under OpenSSH first-match-wins precedence"
+    );
 
     // SshTool::invocation_capabilities MUST request NetworkConnect for the target AND all ProxyJump hops!
     let app_key = PresentedHostKey::ed25519_from_raw_32([0x9A; 32]);
@@ -412,7 +427,11 @@ Host *
     kh.pin_host_key("10.20.0.5", 2222, &app_key);
     let mock = MockSshTransport::new();
     mock.register_host("10.20.0.5", 2222, app_key, SshHostInfo::linux_bash());
-    let tool = SshTool::new(tool_cfg.with_known_hosts(kh).with_transport(Arc::new(mock)));
+    let tool = SshTool::new(
+        tool_cfg
+            .with_known_hosts(kh)
+            .with_transport(Arc::new(mock.clone())),
+    );
     let caps = tool
         .invocation_capabilities(&serde_json::json!({ "op": "connect", "host": "app-prod" }))
         .expect("capabilities");
@@ -446,17 +465,19 @@ Host *
         .expect_err("connect without ProxyJump hop NetworkConnect grant must fail closed");
     assert!(matches!(missing_jump_cap, SdkError::CapabilityDenied(_)));
 
-    // Connecting WITH all target + ProxyJump hop grants succeeds!
+    // Connecting WITH all target + ProxyJump hop grants succeeds and binds ProxyJump on transport!
+    let mock_ref = mock.clone();
     tool.execute(
         make_invocation(
             11,
             serde_json::json!({ "op": "connect", "host": "app-prod", "name": "prod-jump" }),
-            caps,
+            caps.clone(),
         ),
         make_ctx(11),
     )
     .await
     .expect("connect with target and all ProxyJump hop grants must succeed");
+    assert_eq!(mock_ref.proxy_jump_for("10.20.0.5", 2222), app.proxy_jump);
 
     // 2. UntrustedProject loader MUST reject ProxyCommand / LocalCommand / PermitLocalCommand /
     //    KnownHostsCommand / RemoteCommand / Include fail-closed!
@@ -476,14 +497,23 @@ Host *
         );
     }
 
-    // 3. Reject Match exec even in TrustedUser, and reject option-injected or excessive ProxyJump hops!
-    assert!(matches!(
-        SshConfigFile::parse(
-            "Match exec \"id\"\n  User root\n",
-            ConfigTrustLevel::TrustedUser
-        ),
-        Err(SshError::DangerousConfigDirective(_))
-    ));
+    // 3. Reject ALL forms of Match exec (`exec`, `!exec`, `exec=...`, `!exec=...`) even in
+    //    TrustedUser, and reject option-injected or excessive ProxyJump hops!
+    for match_exec_line in [
+        "Match exec \"id\"\n  User root\n",
+        "Match !exec \"id\"\n  User root\n",
+        "Match exec=\"id\"\n  User root\n",
+        "Match !exec=\"id\"\n  User root\n",
+        "Match host prod !exec=true\n  User root\n",
+    ] {
+        assert!(
+            matches!(
+                SshConfigFile::parse(match_exec_line, ConfigTrustLevel::TrustedUser),
+                Err(SshError::DangerousConfigDirective(_))
+            ),
+            "must reject `{match_exec_line}`"
+        );
+    }
     assert!(
         SshConfigFile::parse(
             "Host bad\n  ProxyJump -oProxyCommand=sh\n",
@@ -503,11 +533,189 @@ Host *
         .is_err()
     );
 
-    // 4. Missing user ssh_config file is a clean no-op for `with_user_ssh_config_if_present`.
+    // 4. Missing user ssh_config file is a clean no-op for `with_user_ssh_config_if_present`,
+    //    and oversized ssh_config files fail closed on bounded read!
     let no_cfg = SshToolConfig::new(tmp.path())
         .with_user_ssh_config_if_present(tmp.path().join("does-not-exist"))
         .expect("missing optional user config is ok");
     assert!(no_cfg.ssh_config.is_none());
+
+    let big_cfg_path = tmp.path().join("oversized_ssh_config");
+    fs::write(
+        &big_cfg_path,
+        vec![b'#'; oms_tool_ssh::MAX_SSH_CONFIG_BYTES + 16],
+    )
+    .expect("write oversized ssh_config");
+    let big_err = SshConfigFile::load_from_file(&big_cfg_path, ConfigTrustLevel::TrustedUser)
+        .expect_err("oversized ssh_config must fail closed");
+    assert!(
+        matches!(big_err, SshError::InvalidArgument(_)),
+        "{big_err:?}"
+    );
+}
+
+#[tokio::test]
+async fn proxy_jump_resolution_expands_chains_supports_duplicate_siblings_and_rejects_cycles_and_percent_tokens()
+ {
+    let cfg = SshConfigFile::parse(
+        r"
+Host outer
+    HostName 10.0.0.1
+    User outuser
+    Port 2201
+
+Host inner
+    HostName 10.0.0.2
+    User inuser
+    Port 2202
+    ProxyJump outer
+
+Host chained-app
+    HostName 10.0.0.3
+    User appuser
+    ProxyJump inner
+
+Host dup-siblings
+    HostName 10.0.0.4
+    ProxyJump alice@outer,bob@outer
+
+Host self-cycle
+    HostName 10.0.0.5
+    ProxyJump self-cycle
+
+Host mut-a
+    HostName 10.0.0.6
+    ProxyJump mut-b
+
+Host mut-b
+    HostName 10.0.0.7
+    ProxyJump mut-a
+
+Host bad-percent-hop
+    HostName %p.internal.example
+
+Host via-bad-percent
+    HostName 10.0.0.8
+    ProxyJump bad-percent-hop
+
+Host h1
+    HostName 10.1.0.1
+Host h2
+    HostName 10.1.0.2
+    ProxyJump h1
+Host h3
+    HostName 10.1.0.3
+    ProxyJump h2
+Host h4
+    HostName 10.1.0.4
+    ProxyJump h3
+Host h5
+    HostName 10.1.0.5
+    ProxyJump h4
+Host too-deep
+    HostName 10.1.0.6
+    ProxyJump h5
+",
+        ConfigTrustLevel::TrustedUser,
+    )
+    .expect("parse ssh_config");
+
+    // Chained ProxyJump aliases expand recursively in exact jump order: [outer, inner].
+    let chained = cfg
+        .resolve_checked("chained-app")
+        .expect("chained ProxyJump");
+    assert_eq!(chained.proxy_jump.len(), 2);
+    assert_eq!(chained.proxy_jump[0].host, "10.0.0.1");
+    assert_eq!(chained.proxy_jump[0].username.as_deref(), Some("outuser"));
+    assert_eq!(chained.proxy_jump[0].port, 2201);
+    assert_eq!(chained.proxy_jump[1].host, "10.0.0.2");
+    assert_eq!(chained.proxy_jump[1].username.as_deref(), Some("inuser"));
+    assert_eq!(chained.proxy_jump[1].port, 2202);
+
+    // Duplicate sibling hops both resolve `outer`'s HostName and Port without false cycle hit.
+    let dup = cfg
+        .resolve_checked("dup-siblings")
+        .expect("duplicate sibling hops");
+    assert_eq!(dup.proxy_jump.len(), 2);
+    assert_eq!(dup.proxy_jump[0].host, "10.0.0.1");
+    assert_eq!(dup.proxy_jump[0].username.as_deref(), Some("alice"));
+    assert_eq!(dup.proxy_jump[0].port, 2201);
+    assert_eq!(dup.proxy_jump[1].host, "10.0.0.1");
+    assert_eq!(dup.proxy_jump[1].username.as_deref(), Some("bob"));
+    assert_eq!(dup.proxy_jump[1].port, 2201);
+
+    // Self-cycles, mutual cycles, invalid %-token hop hostnames, and chains > MAX_PROXY_JUMP_HOPS
+    // MUST fail closed!
+    for bad_alias in ["self-cycle", "mut-a", "via-bad-percent", "too-deep"] {
+        assert!(
+            cfg.resolve_checked(bad_alias).is_err(),
+            "`{bad_alias}` must fail closed in resolve_checked"
+        );
+    }
+
+    // SshTool::invocation_capabilities MUST reject invalid %-token ProxyJump hop BEFORE building
+    // `tcp://` origins!
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tool = SshTool::new(SshToolConfig::new(tmp.path()).with_ssh_config(cfg.clone()));
+    for bad_alias in ["self-cycle", "mut-a", "via-bad-percent", "too-deep"] {
+        assert!(
+            tool.invocation_capabilities(
+                &serde_json::json!({ "op": "connect", "host": bad_alias })
+            )
+            .is_err(),
+            "invocation_capabilities must fail closed for `{bad_alias}`"
+        );
+    }
+
+    // SshFileTransfer MUST enforce NetworkConnect capabilities for ProxyJump hops AND pass
+    // resolved ProxyJump hops to the transport!
+    let app_key = PresentedHostKey::ed25519_from_raw_32([0x9B; 32]);
+    let mut kh = KnownHostsStore::new();
+    kh.pin_host_key("10.0.0.3", 22, &app_key);
+    let mock = MockSshTransport::new();
+    mock.register_host("10.0.0.3", 22, app_key, SshHostInfo::linux_bash());
+    mock.put_remote_file("10.0.0.3", 22, "/etc/app.conf", b"ok=1\n".to_vec());
+
+    let transfer =
+        SshFileTransfer::new(Arc::new(mock.clone()), Arc::new(kh)).with_ssh_config(Arc::new(cfg));
+    // Missing jump-hop NetworkConnect grants -> MUST fail closed!
+    let denied = transfer
+        .read_cas(
+            "ssh://chained-app/etc/app.conf",
+            &BTreeMap::new(),
+            &AuthMethod::Agent,
+            None,
+            &[tcp_cap("10.0.0.3", 22)],
+            &mut CancelSignal::never(),
+        )
+        .await
+        .expect_err("SshFileTransfer without ProxyJump hop grants must fail closed");
+    assert!(
+        matches!(denied, SshError::CapabilityDenied(_)),
+        "{denied:?}"
+    );
+
+    // With target + all chained jump-hop grants -> succeeds AND routes ProxyJump to transport!
+    let all_caps = vec![
+        tcp_cap("10.0.0.3", 22),
+        tcp_cap("10.0.0.1", 2201),
+        tcp_cap("10.0.0.2", 2202),
+    ];
+    let read = transfer
+        .read_cas(
+            "ssh://chained-app/etc/app.conf",
+            &BTreeMap::new(),
+            &AuthMethod::Agent,
+            None,
+            &all_caps,
+            &mut CancelSignal::never(),
+        )
+        .await
+        .expect("SshFileTransfer with target and all ProxyJump hop grants must succeed");
+    assert_eq!(read.bytes, b"ok=1\n");
+    let exec_log = mock.executed_commands();
+    assert_eq!(exec_log.len(), 1);
+    assert_eq!(exec_log[0].proxy_jump, chained.proxy_jump);
 }
 
 // ============================================================================
@@ -590,6 +798,16 @@ fn control_master_builder_modes_and_capacity_enforcement_behave_deterministicall
     );
     assert!(fwd_cmd.args.contains(&"-L".to_owned()));
 
+    // Keep ControlMaster test directory short on Unix so macOS stays far below the 104-byte
+    // sockaddr_un.sun_path limit.
+    #[cfg(unix)]
+    let cm_short_root = tempfile::Builder::new()
+        .prefix("cm-")
+        .tempdir_in("/tmp")
+        .expect("short unix cm dir");
+    #[cfg(unix)]
+    let cm_dir = cm_short_root.path().to_path_buf();
+    #[cfg(not(unix))]
     let cm_dir = tmp.path().join("cm");
     let cm_cfg = ControlMasterConfig::new(&cm_dir)
         .with_persist_secs(60)
@@ -733,14 +951,22 @@ async fn persistent_remote_shell_tracks_cwd_env_truncation_and_invalidates_epoch
     assert_eq!(second.state.get_env("DEPLOY_ENV"), Some("prod"));
     assert_eq!(second.state.command_count(), 2);
 
-    // Rejects forbidden control characters before writing anything to the remote shell.
+    // Rejects forbidden control characters and oversized commands before writing to the shell.
     assert!(matches!(
         build_framed_shell_packet("echo \x1b[31m", "0123456789abcdef", true),
         Err(SshError::OptionInjectionBlocked(_))
     ));
+    let oversized = "a".repeat(MAX_PERSISTENT_SHELL_COMMAND_BYTES + 1);
+    assert!(matches!(
+        build_framed_shell_packet(&oversized, "0123456789abcdef", true),
+        Err(SshError::InvalidArgument(_))
+    ));
 
     // Closing the owner tears down the shell AND invalidates the captured epoch!
-    manager.close_owner("owner-a").await;
+    manager
+        .close_owner("owner-a")
+        .await
+        .expect("close owner succeeds");
     assert_eq!(manager.active_count(), 0);
     let stale_err = manager
         .execute_registered(
@@ -757,6 +983,51 @@ async fn persistent_remote_shell_tracks_cwd_env_truncation_and_invalidates_epoch
     assert!(matches!(stale_err, SshError::Cancelled(_)));
 
     server_task.abort();
+}
+
+#[tokio::test]
+async fn persistent_remote_shell_enforces_timeout_and_cancel_when_writer_pipe_is_stalled() {
+    // 64-byte duplex buffer with NO reader draining it -> write_all stalls immediately!
+    let (stalled_writer, _unread_peer) = tokio::io::duplex(64);
+    let (_never_written, idle_reader) = tokio::io::duplex(64);
+    let mut shell = PersistentRemoteShell::from_streams(
+        stalled_writer,
+        idle_reader,
+        PosixRemoteShell::Sh,
+        PersistentShellLimits::default(),
+    );
+
+    let outcome = shell
+        .execute(
+            &"x".repeat(512),
+            Duration::from_millis(50),
+            &mut CancelSignal::never(),
+        )
+        .await
+        .expect("stalled writer must time out cleanly instead of hanging");
+    assert!(outcome.timed_out);
+    assert!(shell.is_closed());
+
+    // Cancellation during stalled write must return Cancelled immediately!
+    let (stalled_writer2, _unread_peer2) = tokio::io::duplex(64);
+    let (_never_written2, idle_reader2) = tokio::io::duplex(64);
+    let mut shell2 = PersistentRemoteShell::from_streams(
+        stalled_writer2,
+        idle_reader2,
+        PosixRemoteShell::Sh,
+        PersistentShellLimits::default(),
+    );
+    let (tx, mut cancel) = CancelSignal::channel();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        tx.send(true).expect("send cancel signal");
+    });
+    let err = shell2
+        .execute(&"y".repeat(512), Duration::from_secs(5), &mut cancel)
+        .await
+        .expect_err("stalled writer must honor CancelSignal");
+    assert!(matches!(err, SshError::Cancelled(_)), "{err:?}");
+    assert!(shell2.is_closed());
 }
 
 // ============================================================================
@@ -1319,7 +1590,9 @@ printf 'Linux\n'"#,
             .open_connection(&endpoint, &AuthMethod::Agent, true)
             .await
             .expect("open multiplexed connection");
-        let master = cm_manager.master_for(&endpoint).expect("registered master");
+        let master = cm_manager
+            .master_for(&endpoint, &AuthMethod::Agent)
+            .expect("registered master");
         fs::write(&master.socket_path, b"mux-socket").unwrap();
 
         let fwd = parse_port_forward_str("L:18090:127.0.0.1:8080", SshForwardType::Local).unwrap();
@@ -1336,7 +1609,11 @@ printf 'Linux\n'"#,
             .await
             .expect("ControlMaster -O exit");
 
-        assert!(cm_manager.master_for(&endpoint).is_none());
+        assert!(
+            cm_manager
+                .master_for(&endpoint, &AuthMethod::Agent)
+                .is_none()
+        );
         assert!(
             !master.socket_path.exists(),
             "ControlMaster socket must be unlinked on close_connection"
@@ -1572,5 +1849,533 @@ exec /bin/sh -c "$cmd""#,
         assert_eq!(listed[0].name, "nested");
         assert_eq!(listed[0].kind, RemoteFileKind::Directory);
         assert!(listed.iter().any(|entry| entry.name == "secret.conf"));
+
+        // Unreadable regular file (chmod 000) MUST fail closed on read_cas & read_for_edit
+        // instead of returning an empty 0-byte Ok result!
+        let unreadable_file = tmp.path().join("unreadable.conf");
+        fs::write(&unreadable_file, b"secret-content").unwrap();
+        fs::set_permissions(&unreadable_file, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&unreadable_file).is_err() {
+            let unreadable_uri = format!("ssh://posix{}", unreadable_file.display());
+            let read_err = transfer
+                .read_cas(
+                    &unreadable_uri,
+                    &open_sessions,
+                    &AuthMethod::Agent,
+                    None,
+                    &caps,
+                    &mut CancelSignal::never(),
+                )
+                .await
+                .expect_err("read_cas must fail closed on unreadable chmod 000 file");
+            assert!(
+                matches!(read_err, SshError::Transport(_)),
+                "expected Transport error on permission denied, got {read_err:?}"
+            );
+            let edit_read_err = transfer
+                .read_for_edit(
+                    &unreadable_uri,
+                    &open_sessions,
+                    &AuthMethod::Agent,
+                    None,
+                    &caps,
+                    &mut CancelSignal::never(),
+                )
+                .await
+                .expect_err("read_for_edit must fail closed on unreadable chmod 000 file");
+            assert!(
+                matches!(edit_read_err, SshError::Transport(_)),
+                "expected Transport error on permission denied, got {edit_read_err:?}"
+            );
+        }
+        fs::set_permissions(&unreadable_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // cas_edit on missing parent dir or symlink inside a read-only parent dir MUST report
+        // NotFound / InvalidArgument rather than Transport!
+        let missing_parent_uri = format!(
+            "ssh://posix{}/no-such-parent/file.txt",
+            tmp.path().display()
+        );
+        let missing_err = transfer
+            .cas_edit(
+                &missing_parent_uri,
+                &open_sessions,
+                &AuthMethod::Agent,
+                &read_v1.sha256,
+                b"new",
+                &caps,
+                &mut CancelSignal::never(),
+            )
+            .await
+            .expect_err("cas_edit on missing parent must return NotFound");
+        assert!(
+            matches!(missing_err, SshError::NotFound(_)),
+            "expected NotFound, got {missing_err:?}"
+        );
+
+        let ro_dir = tmp.path().join("readonly_dir");
+        fs::create_dir(&ro_dir).unwrap();
+        let ro_link = ro_dir.join("link.conf");
+        std::os::unix::fs::symlink(&target_file, &ro_link).unwrap();
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let ro_link_uri = format!("ssh://posix{}", ro_link.display());
+        let ro_link_err = transfer
+            .cas_edit(
+                &ro_link_uri,
+                &open_sessions,
+                &AuthMethod::Agent,
+                &read_v1.sha256,
+                b"new",
+                &caps,
+                &mut CancelSignal::never(),
+            )
+            .await
+            .expect_err("cas_edit on symlink in read-only dir must return InvalidArgument");
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            matches!(ro_link_err, SshError::InvalidArgument(_)),
+            "expected InvalidArgument for symlink, got {ro_link_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn control_master_isolates_sibling_users_checks_capacity_before_spawn_and_propagates_cancel_errors()
+     {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let kh_file = tmp.path().join("known_hosts");
+        let log_file = tmp.path().join("iso_mux.log");
+        let fail_flag = tmp.path().join("fail_cancel");
+        let key = PresentedHostKey::ed25519_from_raw_32([0xB5; 32]);
+        fs::write(&kh_file, key.to_known_hosts_line("iso.example.com", 22)).unwrap();
+
+        let fake_ssh = tmp.path().join("fake_iso_ssh");
+        write_posix_script(
+            &fake_ssh,
+            &format!(
+                r#"printf '%s\n' "$*" >> '{}'
+if [ -f '{}' ]; then
+  for arg in "$@"; do
+    if [ "$arg" = "cancel" ] || [ "$arg" = "exit" ]; then
+      printf 'mux operation failed\n' >&2
+      exit 1
+    fi
+  done
+fi
+printf 'Linux\n'"#,
+                log_file.display(),
+                fail_flag.display()
+            ),
+        );
+
+        let cm_root = tempfile::Builder::new()
+            .prefix("cm-")
+            .tempdir_in("/tmp")
+            .expect("short unix cm dir");
+        let cm_manager = Arc::new(
+            ControlMasterManager::new(
+                ControlMasterConfig::new(cm_root.path())
+                    .with_persist_secs(120)
+                    .with_max_masters(2),
+            )
+            .expect("cm manager"),
+        );
+        let broker = Arc::new(InMemorySshCredentialBroker::new());
+        let k1 = SecretHandleId::new("sec_iso_k1").unwrap();
+        let k2 = SecretHandleId::new("sec_iso_k2").unwrap();
+        broker.register_key(k1.clone(), b"KEY1".to_vec()).unwrap();
+        broker.register_key(k2.clone(), b"KEY2".to_vec()).unwrap();
+
+        let transport = ConfinedOpenSshTransport::new(
+            OpenSshCommandBuilder::new(&fake_ssh, &kh_file),
+            tmp.path(),
+            OpenSshExecutionMode::CleanEnvProcess,
+        )
+        .with_credential_broker(broker)
+        .with_control_master(Arc::clone(&cm_manager));
+
+        let ep_alice = SshEndpoint {
+            host: "iso.example.com".to_owned(),
+            username: Some("alice".to_owned()),
+            port: 22,
+            explicit_port: false,
+        };
+        let ep_bob = SshEndpoint {
+            host: "iso.example.com".to_owned(),
+            username: Some("bob".to_owned()),
+            port: 22,
+            explicit_port: false,
+        };
+        let ep_charlie = SshEndpoint {
+            host: "iso.example.com".to_owned(),
+            username: Some("charlie".to_owned()),
+            port: 22,
+            explicit_port: false,
+        };
+        let auth1 = AuthMethod::KeyHandle(k1);
+        let auth2 = AuthMethod::KeyHandle(k2);
+
+        // Open two isolated masters on the SAME (host, port).
+        transport
+            .open_connection(&ep_alice, &auth1, true)
+            .await
+            .expect("alice open");
+        transport
+            .open_connection(&ep_bob, &auth2, true)
+            .await
+            .expect("bob open");
+
+        let m_alice = cm_manager
+            .master_for(&ep_alice, &auth1)
+            .expect("alice master");
+        let m_bob = cm_manager.master_for(&ep_bob, &auth2).expect("bob master");
+        assert_ne!(m_alice.socket_path, m_bob.socket_path);
+
+        // Exceeding max_masters=2 MUST fail closed BEFORE spawning `ssh`!
+        let invocations_before = fs::read_to_string(&log_file).unwrap().lines().count();
+        let cap_err = transport
+            .open_connection(&ep_charlie, &AuthMethod::Agent, true)
+            .await
+            .expect_err("3rd master exceeds max_masters=2");
+        assert!(
+            matches!(cap_err, SshError::CapabilityDenied(_)),
+            "{cap_err:?}"
+        );
+        let invocations_after = fs::read_to_string(&log_file).unwrap().lines().count();
+        assert_eq!(
+            invocations_before, invocations_after,
+            "open_connection must NOT spawn ssh when ControlMaster capacity is already full"
+        );
+
+        // Exec with unauthenticated Agent on alice MUST NOT reuse alice's KeyHandle ControlMaster!
+        transport
+            .exec_command(
+                &ep_alice,
+                &AuthMethod::Agent,
+                "id",
+                Duration::from_secs(5),
+                4096,
+                &mut CancelSignal::never(),
+            )
+            .await
+            .expect("agent exec");
+        let last_line = fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap()
+            .to_owned();
+        assert!(
+            last_line.contains("-oControlMaster=no")
+                && !last_line.contains(&m_alice.socket_path.to_string_lossy().into_owned()),
+            "different auth must NEVER hijack alice's ControlMaster socket: {last_line}"
+        );
+
+        // Start a forward on alice, then fail `-O cancel` and confirm stop_forward returns Err!
+        let fwd = parse_port_forward_str("L:18099:127.0.0.1:80", SshForwardType::Local).unwrap();
+        transport
+            .start_forward_with_auth(&ep_alice, &auth1, &fwd, PortForwardPolicy::default())
+            .await
+            .expect("start forward on alice");
+        fs::write(&fail_flag, b"1").unwrap();
+        let cancel_err = transport
+            .stop_forward_with_auth(&ep_alice, &auth1, &fwd)
+            .await
+            .expect_err("failed -O cancel must propagate Transport error");
+        assert!(
+            matches!(cancel_err, SshError::Transport(_)),
+            "{cancel_err:?}"
+        );
+        assert_eq!(
+            transport.active_forwards("iso.example.com", 22),
+            vec![fwd.clone()],
+            "failed -O cancel must keep forward tracked"
+        );
+
+        // Closing connection when `-O exit` fails must propagate error AND still unlink masters.
+        let close_err = transport
+            .close_connection(&ep_alice)
+            .await
+            .expect_err("failed -O exit must propagate error");
+        assert!(matches!(close_err, SshError::Transport(_)), "{close_err:?}");
+        assert_eq!(cm_manager.list_active_masters(), Vec::new());
+
+        // When two distinct credentials are open for the EXACT SAME (host, port, username),
+        // direct `start_forward` without explicit AuthMethod MUST fail closed (never guess!).
+        fs::remove_file(&fail_flag).unwrap();
+        let auth1_again = AuthMethod::KeyHandle(SecretHandleId::new("sec_iso_k1").unwrap());
+        let auth2_again = AuthMethod::KeyHandle(SecretHandleId::new("sec_iso_k2").unwrap());
+        transport
+            .open_connection(&ep_alice, &auth1_again, true)
+            .await
+            .expect("alice auth1");
+        transport
+            .open_connection(&ep_alice, &auth2_again, true)
+            .await
+            .expect("alice auth2");
+        let ambig_err = transport
+            .start_forward(&ep_alice, &fwd)
+            .await
+            .expect_err("ambiguous credentials on same endpoint must fail closed without auth");
+        assert!(
+            matches!(ambig_err, SshError::CapabilityDenied(_)),
+            "{ambig_err:?}"
+        );
+        // Explicit start_forward_with_auth succeeds cleanly for each credential!
+        transport
+            .start_forward_with_auth(&ep_alice, &auth1_again, &fwd, PortForwardPolicy::default())
+            .await
+            .expect("explicit auth1 forward");
+        transport
+            .close_connection(&ep_alice)
+            .await
+            .expect("cleanup alice");
+    }
+
+    #[tokio::test]
+    async fn dedicated_port_forward_tunnel_drains_heavy_stdout_and_stderr_without_deadlocking() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let kh_file = tmp.path().join("known_hosts");
+        let done_marker = tmp.path().join("flood_done");
+        let key = PresentedHostKey::ed25519_from_raw_32([0xB6; 32]);
+        fs::write(&kh_file, key.to_known_hosts_line("flood.example.com", 22)).unwrap();
+
+        // Stand-in tunnel that waits past the 60ms startup probe, then floods > 256 KiB to BOTH
+        // stdout and stderr (well above Linux 64 KiB / macOS 16 KiB pipe buffers), then touches
+        // `done_marker` and keeps running.
+        let fake_ssh = tmp.path().join("fake_flood_ssh");
+        write_posix_script(
+            &fake_ssh,
+            &format!(
+                r#"sleep 0.1
+line="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+block="$line$line$line$line$line$line$line$line"
+i=0
+while [ "$i" -lt 600 ]; do
+  printf '%s\n' "$block"
+  printf '%s\n' "$block" >&2
+  i=$((i + 1))
+done
+printf 'ok' > '{}'
+sleep 30"#,
+                done_marker.display()
+            ),
+        );
+
+        let transport = ConfinedOpenSshTransport::new(
+            OpenSshCommandBuilder::new(&fake_ssh, &kh_file),
+            tmp.path(),
+            OpenSshExecutionMode::CleanEnvProcess,
+        )
+        .with_forward_startup_probe(Duration::from_millis(60));
+        let endpoint = SshEndpoint {
+            host: "flood.example.com".to_owned(),
+            username: None,
+            port: 22,
+            explicit_port: false,
+        };
+        let fwd = parse_port_forward_str("L:18095:127.0.0.1:80", SshForwardType::Local).unwrap();
+        transport
+            .start_forward(&endpoint, &fwd)
+            .await
+            .expect("start flood tunnel");
+
+        // Wait up to 5 seconds for the tunnel to complete writing >300 KiB on both pipes.
+        let mut completed = false;
+        for _ in 0..100 {
+            if done_marker.exists() {
+                completed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        transport
+            .stop_forward(&endpoint, &fwd)
+            .await
+            .expect("stop flood tunnel");
+        assert!(
+            completed,
+            "dedicated ssh -N tunnel deadlocked writing >256 KiB of stdout/stderr!"
+        );
+    }
+
+    #[tokio::test]
+    async fn ssh_tool_and_file_transfer_pass_proxy_jump_before_proxy_command_none_end_to_end() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let kh_file = tmp.path().join("known_hosts");
+        let log_file = tmp.path().join("jump_argv.log");
+        let key = PresentedHostKey::ed25519_from_raw_32([0xB7; 32]);
+        let mut kh = KnownHostsStore::new();
+        kh.pin_host_key("10.50.0.10", 2222, &key);
+        fs::write(&kh_file, key.to_known_hosts_line("10.50.0.10", 2222)).unwrap();
+
+        let fake_ssh = tmp.path().join("fake_jump_ssh");
+        write_posix_script(
+            &fake_ssh,
+            &format!(
+                r#"printf '%s\n' "$*" >> '{}'
+cmd=""
+for arg in "$@"; do
+  cmd="$arg"
+done
+if [ "$cmd" = "uname -s" ]; then
+  printf 'Linux\n'
+else
+  exec /bin/sh -c "$cmd"
+fi"#,
+                log_file.display()
+            ),
+        );
+
+        let ssh_cfg = Arc::new(
+            SshConfigFile::parse(
+                r"
+Host outer-bastion
+    HostName 10.50.0.1
+    User jump1
+    Port 2201
+
+Host inner-bastion
+    HostName 10.50.0.2
+    User jump2
+    Port 2202
+    ProxyJump outer-bastion
+
+Host private-app
+    HostName 10.50.0.10
+    User deploy
+    Port 2222
+    ProxyJump inner-bastion
+",
+                ConfigTrustLevel::TrustedUser,
+            )
+            .expect("parse ssh_config"),
+        );
+
+        let transport = Arc::new(ConfinedOpenSshTransport::new(
+            OpenSshCommandBuilder::new(&fake_ssh, &kh_file),
+            tmp.path(),
+            OpenSshExecutionMode::CleanEnvProcess,
+        ));
+        transport.register_scanned_host_key("10.50.0.10", 2222, key);
+
+        let tool = SshTool::new(
+            SshToolConfig::new(tmp.path())
+                .with_known_hosts(kh.clone())
+                .with_ssh_config((*ssh_cfg).clone())
+                .with_transport(Arc::clone(&transport) as Arc<dyn SshTransport>),
+        );
+        let caps = vec![
+            tcp_cap("10.50.0.10", 2222),
+            tcp_cap("10.50.0.1", 2201),
+            tcp_cap("10.50.0.2", 2202),
+        ];
+
+        tool.execute(
+            make_invocation(
+                1,
+                serde_json::json!({ "op": "connect", "host": "private-app", "name": "priv" }),
+                caps.clone(),
+            ),
+            make_ctx(1),
+        )
+        .await
+        .expect("connect via chained ProxyJump");
+
+        tool.execute(
+            make_invocation(
+                2,
+                serde_json::json!({ "op": "exec", "name": "priv", "command": "printf ok" }),
+                caps.clone(),
+            ),
+            make_ctx(2),
+        )
+        .await
+        .expect("exec via chained ProxyJump");
+
+        let target_file = tmp.path().join("jump_target.txt");
+        fs::write(&target_file, b"jumped\n").unwrap();
+        let transfer =
+            SshFileTransfer::new(transport, Arc::new(kh)).with_ssh_config(Arc::clone(&ssh_cfg));
+        let read = transfer
+            .read_cas(
+                &format!("ssh://private-app{}", target_file.display()),
+                &BTreeMap::new(),
+                &AuthMethod::Agent,
+                None,
+                &caps,
+                &mut CancelSignal::never(),
+            )
+            .await
+            .expect("file transfer via chained ProxyJump");
+        assert_eq!(read.bytes, b"jumped\n");
+
+        let log = fs::read_to_string(&log_file).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 3, "expected connect + exec + read_cas: {log}");
+        let expected_jump = "-oProxyJump=jump1@10.50.0.1:2201,jump2@10.50.0.2:2202";
+        for line in lines {
+            let jump_idx = line
+                .find(expected_jump)
+                .unwrap_or_else(|| panic!("missing `{expected_jump}` in `{line}`"));
+            let cmd_idx = line
+                .find("-oProxyCommand=none")
+                .unwrap_or_else(|| panic!("missing `-oProxyCommand=none` in `{line}`"));
+            assert!(
+                jump_idx < cmd_idx,
+                "ProxyJump must precede ProxyCommand=none in `{line}`"
+            );
+        }
+
+        // Verify with the real installed OpenSSH `ssh -G` (when available) that our builder's
+        // argument ordering actually activates ProxyJump instead of being discarded by
+        // `-oProxyCommand=none`.
+        if Path::new("/usr/bin/ssh").exists() {
+            let real_builder = OpenSshCommandBuilder::new("/usr/bin/ssh", &kh_file);
+            let jump_hops = ssh_cfg.resolve_checked("private-app").unwrap().proxy_jump;
+            let built = real_builder
+                .build_with_options(
+                    &SshEndpoint {
+                        host: "10.50.0.10".to_owned(),
+                        username: Some("deploy".to_owned()),
+                        port: 2222,
+                        explicit_port: true,
+                    },
+                    &AuthMethod::Agent,
+                    &OpenSshCommandOptions {
+                        proxy_jump: &jump_hops,
+                        ..OpenSshCommandOptions::default()
+                    },
+                )
+                .expect("build real ssh args");
+            let mut g_args = vec!["-G".to_owned()];
+            g_args.extend(built.args);
+            let output = Command::new("/usr/bin/ssh")
+                .args(&g_args)
+                .output()
+                .expect("run ssh -G");
+            assert!(output.status.success(), "{output:?}");
+            let effective = String::from_utf8_lossy(&output.stdout);
+            let proxyjump_line = effective
+                .lines()
+                .find(|line| line.starts_with("proxyjump "))
+                .unwrap_or_else(|| {
+                    panic!("OpenSSH `ssh -G` did not activate ProxyJump! output:\n{effective}")
+                });
+            assert!(
+                proxyjump_line.contains("jump1@")
+                    && proxyjump_line.contains("10.50.0.1")
+                    && proxyjump_line.contains("2201")
+                    && proxyjump_line.contains("jump2@")
+                    && proxyjump_line.contains("10.50.0.2")
+                    && proxyjump_line.contains("2202"),
+                "unexpected effective proxyjump line: `{proxyjump_line}`"
+            );
+            assert!(
+                !effective
+                    .lines()
+                    .any(|line| line.starts_with("proxycommand ")),
+                "ProxyCommand must stay disabled: {effective}"
+            );
+        }
     }
 }

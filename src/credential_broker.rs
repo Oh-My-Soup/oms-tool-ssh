@@ -58,7 +58,7 @@ impl BrokeredPrivateKey {
         Ok(Self { bytes: wrapped })
     }
 
-    pub(crate) fn as_bytes(&self) -> &[u8] {
+    fn as_bytes(&self) -> &[u8] {
         self.bytes.as_slice()
     }
 }
@@ -102,7 +102,7 @@ impl BrokeredPassword {
         Ok(Self { secret: wrapped })
     }
 
-    pub(crate) fn as_str(&self) -> &str {
+    fn as_str(&self) -> &str {
         self.secret.as_str()
     }
 }
@@ -363,7 +363,11 @@ impl Drop for EphemeralCredentialGuard {
     fn drop(&mut self) {
         scrub_and_remove_file(&self.secret_file);
         if let Some(program) = &self.askpass_program {
-            drop(fs::remove_file(program));
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "Drop cannot return errors; owning TempDir drop also removes remaining files"
+            )]
+            let _ = fs::remove_file(program);
         }
     }
 }
@@ -407,10 +411,38 @@ fn enforce_owner_private_dir(path: &Path) -> Result<(), SshError> {
             "SSH credential directory failed 0700 owner-private verification".to_owned(),
         ));
     }
+    oms_platform_user::private::check_private(path).map_err(|error| {
+        SshError::CapabilityDenied(format!(
+            "SSH credential directory failed owner-private check: {error}"
+        ))
+    })?;
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn enforce_owner_private_dir(path: &Path) -> Result<(), SshError> {
+    let meta = fs::symlink_metadata(path).map_err(|error| {
+        SshError::Transport(format!("failed inspecting SSH credential dir: {error}"))
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(SshError::CapabilityDenied(
+            "SSH credential directory must be a real owner-private directory".to_owned(),
+        ));
+    }
+    oms_platform_user::private::restrict_existing(path).map_err(|error| {
+        SshError::CapabilityDenied(format!(
+            "failed restricting SSH credential directory ACL to owner-only: {error}"
+        ))
+    })?;
+    oms_platform_user::private::check_private(path).map_err(|error| {
+        SshError::CapabilityDenied(format!(
+            "SSH credential directory failed owner-private ACL verification: {error}"
+        ))
+    })?;
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
 fn enforce_owner_private_dir(path: &Path) -> Result<(), SshError> {
     let meta = fs::symlink_metadata(path).map_err(|error| {
         SshError::Transport(format!("failed inspecting SSH credential dir: {error}"))
@@ -424,21 +456,35 @@ fn enforce_owner_private_dir(path: &Path) -> Result<(), SshError> {
 }
 
 fn write_private_file(path: &Path, bytes: &[u8], unix_mode: u32) -> Result<(), SshError> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(unix_mode);
-    }
-    #[cfg(not(unix))]
-    let _ = unix_mode;
+    #[cfg(windows)]
+    let mut file = {
+        let _ = unix_mode;
+        oms_platform_user::private::create_new_file(path).map_err(|error| {
+            SshError::Transport(format!(
+                "failed creating ephemeral private SSH credential file: {error}"
+            ))
+        })?
+    };
 
-    let mut file = options.open(path).map_err(|error| {
-        SshError::Transport(format!(
-            "failed creating ephemeral private SSH credential file: {error}"
-        ))
-    })?;
+    #[cfg(not(windows))]
+    let mut file = {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(unix_mode);
+        }
+        #[cfg(not(unix))]
+        let _ = unix_mode;
+
+        options.open(path).map_err(|error| {
+            SshError::Transport(format!(
+                "failed creating ephemeral private SSH credential file: {error}"
+            ))
+        })?
+    };
+
     file.write_all(bytes).map_err(|error| {
         SshError::Transport(format!(
             "failed writing ephemeral SSH credential file: {error}"
@@ -470,6 +516,14 @@ fn write_private_file(path: &Path, bytes: &[u8], unix_mode: u32) -> Result<(), S
             ));
         }
     }
+    #[cfg(any(unix, windows))]
+    {
+        oms_platform_user::private::check_private(path).map_err(|error| {
+            SshError::CapabilityDenied(format!(
+                "ephemeral SSH credential file failed owner-private verification: {error}"
+            ))
+        })?;
+    }
     Ok(())
 }
 
@@ -480,12 +534,24 @@ fn scrub_and_remove_file(path: &Path) {
             let scrub_len = file_len.min(MAX_BROKERED_KEY_BYTES.saturating_add(16));
             if let Ok(mut file) = OpenOptions::new().write(true).open(path) {
                 let zeros = vec![0u8; scrub_len];
-                drop(file.write_all(&zeros));
-                drop(file.flush());
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "Drop-time zero-overwrite scrub is best-effort before unlinking the ephemeral secret file"
+                )]
+                let _ = file.write_all(&zeros);
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "Drop-time flush is best-effort before unlinking the ephemeral secret file"
+                )]
+                let _ = file.flush();
             }
         }
     }
-    drop(fs::remove_file(path));
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "Drop-time unlink is best-effort; owning TempDir drop also removes the directory"
+    )]
+    let _ = fs::remove_file(path);
 }
 
 #[cfg(test)]

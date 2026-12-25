@@ -44,9 +44,17 @@ impl SshTool {
             ));
         }
 
-        let (instance_id, endpoint, auth) = self.open_session_instance(&target_name)?;
+        let (instance_id, endpoint, auth, proxy_jump) =
+            self.open_session_instance_with_proxy_jump(&target_name)?;
 
         self.enforce_endpoint_capabilities(&endpoint, &auth, &invocation.granted_capabilities)?;
+        for jump_hop in &proxy_jump {
+            self.enforce_endpoint_capabilities(
+                jump_hop,
+                &crate::auth::AuthMethod::Agent,
+                &invocation.granted_capabilities,
+            )?;
+        }
         for fwd in &requested {
             enforce_port_forward_policy(
                 fwd,
@@ -68,6 +76,7 @@ impl SshTool {
                 &target_name,
                 instance_id,
                 &endpoint,
+                &auth,
                 &requested,
             )
             .await;
@@ -105,6 +114,7 @@ impl SshTool {
         target_name: &str,
         instance_id: SessionInstanceId,
         endpoint: &SshEndpoint,
+        auth: &crate::auth::AuthMethod,
         requested: &[SshPortForward],
     ) -> Result<SshSessionInfo, SshError> {
         let active_forwards = {
@@ -121,10 +131,11 @@ impl SshTool {
 
         // On error or cancellation, leaving `cleanup` armed queues started forwards for
         // `handle_forward`'s post-op drain so rollback is cancellation-safe.
-        let mut cleanup = PendingCleanupGuard::new(&self.state, endpoint, false);
+        let mut cleanup = PendingCleanupGuard::new(&self.state, endpoint, auth, false);
         self.start_forwards_locked(
             host_guard,
             endpoint,
+            auth,
             &active_forwards,
             requested,
             &mut cleanup,
@@ -165,12 +176,12 @@ impl SshTool {
         let target_name = validate_session_name(target_raw)?;
         let requested = collect_requested_forwards(input)?;
 
-        let (instance_id, endpoint) = {
+        let (instance_id, endpoint, auth) = {
             let state = self.lock_state();
             let rec = state.sessions.get(&target_name).ok_or_else(|| {
                 SshError::NotFound(format!("unknown SSH session `{target_name}`"))
             })?;
-            (rec.instance_id, rec.endpoint.clone())
+            (rec.instance_id, rec.endpoint.clone(), rec.auth.clone())
         };
 
         let host_guard = self.lock_host(&endpoint).await;
@@ -182,6 +193,7 @@ impl SshTool {
                 &target_name,
                 instance_id,
                 &endpoint,
+                &auth,
                 &requested,
             )
             .await;
@@ -221,6 +233,7 @@ impl SshTool {
         target_name: &str,
         instance_id: SessionInstanceId,
         endpoint: &SshEndpoint,
+        auth: &crate::auth::AuthMethod,
         requested: &[SshPortForward],
     ) -> Result<(usize, SshSessionInfo), SshError> {
         let to_stop = {
@@ -281,7 +294,10 @@ impl SshTool {
                     removed_count = removed_count.saturating_add(1);
                 }
                 UnforwardStep::StopOnTransport => {
-                    self.config.transport.stop_forward(endpoint, fwd).await?;
+                    self.config
+                        .transport
+                        .stop_forward_with_auth(endpoint, auth, fwd)
+                        .await?;
                     let mut state = self.lock_state();
                     let Some(rec) = state
                         .sessions
@@ -387,7 +403,7 @@ mod tests {
             }),
         )
         .await;
-        let (stale_instance_id, endpoint, _) =
+        let (stale_instance_id, endpoint, stale_auth) =
             tool.open_session_instance("box").expect("initial session");
 
         // Disconnect and reconnect the same session name to the exact same endpoint.
@@ -412,7 +428,14 @@ mod tests {
         let fwd = parse_port_forward_str("D:1084", SshForwardType::Local).expect("forward");
         let host_guard = tool.lock_host(&endpoint).await;
         let err = tool
-            .unforward_with_host_lock(&host_guard, "box", stale_instance_id, &endpoint, &[fwd])
+            .unforward_with_host_lock(
+                &host_guard,
+                "box",
+                stale_instance_id,
+                &endpoint,
+                &stale_auth,
+                &[fwd],
+            )
             .await
             .expect_err("stale instance ID must not mutate fresh session on same endpoint");
         drop(host_guard);

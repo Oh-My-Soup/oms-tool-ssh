@@ -5,7 +5,7 @@
 mod frame;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -41,6 +41,9 @@ pub const MAX_STATE_TRAILER_BYTES: usize = 512 * 1024;
 
 /// Hard ceiling on retained concurrent persistent shell sessions (CS-37).
 pub const MAX_PERSISTENT_SHELL_SESSIONS_CAP: usize = 64;
+
+/// Hard upper bound on a single command dispatched to a persistent remote shell (64 KiB, CS-37).
+pub const MAX_PERSISTENT_SHELL_COMMAND_BYTES: usize = 64 * 1024;
 
 /// POSIX shell dialect used for a retained persistent remote shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -86,7 +89,7 @@ impl Default for PersistentShellLimits {
 }
 
 impl PersistentShellLimits {
-    pub(crate) fn normalized(mut self) -> Self {
+    fn normalized(mut self) -> Self {
         self.max_output_bytes = self.max_output_bytes.clamp(1, MAX_SHELL_OUTPUT_BYTES_CAP);
         self.max_state_trailer_bytes = self
             .max_state_trailer_bytes
@@ -295,23 +298,41 @@ impl PersistentRemoteShell {
         let packet = build_framed_shell_packet(command, &token, !self.initialized_fd9)?;
         self.initialized_fd9 = true;
 
-        if let Err(error) = self.writer.write_all(packet.as_bytes()).await {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let write_result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                self.close().await;
+                return Err(SshError::Cancelled(
+                    "persistent remote SSH shell command cancelled during dispatch".to_owned(),
+                ));
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                self.close().await;
+                return Ok(RemoteShellExecOutcome {
+                    exit_code: None,
+                    stdout: String::new(),
+                    state: self.state.clone(),
+                    timed_out: true,
+                    truncated: false,
+                    state_captured: false,
+                });
+            }
+            res = async {
+                self.writer.write_all(packet.as_bytes()).await?;
+                self.writer.flush().await
+            } => res,
+        };
+        if let Err(error) = write_result {
             self.close().await;
             return Err(SshError::ConnectionLost(format!(
                 "failed writing command to persistent SSH shell: {error}"
-            )));
-        }
-        if let Err(error) = self.writer.flush().await {
-            self.close().await;
-            return Err(SshError::ConnectionLost(format!(
-                "failed flushing command to persistent SSH shell: {error}"
             )));
         }
 
         let mut parser = ShellFrameParser::new(token, self.limits);
         let mut utf8_carry: Vec<u8> = Vec::new();
         let mut read_buf = [0u8; 4096];
-        let deadline = tokio::time::Instant::now() + timeout;
 
         loop {
             let read_res = tokio::select! {
@@ -397,7 +418,11 @@ impl PersistentRemoteShell {
             return;
         }
         self.closed = true;
-        drop(self.writer.shutdown().await);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort stdin pipe EOF during shell teardown; remote peer may already be closed"
+        )]
+        let _ = self.writer.shutdown().await;
         if let Some(mut handle) = self.process.take() {
             handle.child.kill_tree().await;
             drop(handle.credential_guard);
@@ -425,6 +450,19 @@ struct ManagerInner {
     owner_epochs: BTreeMap<String, u64>,
     host_epochs: BTreeMap<(String, u16), u64>,
     all_hosts_epoch: u64,
+    exhausted_owners: BTreeSet<String>,
+    exhausted_hosts: BTreeSet<(String, u16)>,
+    all_hosts_exhausted: bool,
+}
+
+impl ManagerInner {
+    fn is_scope_exhausted(&self, owner_id: &str, host: &str, port: u16) -> bool {
+        self.all_hosts_exhausted
+            || self.exhausted_owners.contains(owner_id)
+            || self
+                .exhausted_hosts
+                .contains(&(host.to_ascii_lowercase(), port))
+    }
 }
 
 /// Manages owner- and endpoint-isolated retained [`PersistentRemoteShell`] instances with
@@ -479,13 +517,20 @@ impl PersistentShellManager {
         endpoint: &SshEndpoint,
         shell: PersistentRemoteShell,
     ) -> Result<(), SshError> {
+        let owner = owner_id.into();
+        let host_lower = endpoint.host.to_ascii_lowercase();
         let key = (
-            owner_id.into(),
-            endpoint.host.to_ascii_lowercase(),
+            owner.clone(),
+            host_lower,
             endpoint.port,
             shell.state().shell(),
         );
         let mut inner = self.lock_inner();
+        if inner.is_scope_exhausted(&owner, &endpoint.host, endpoint.port) {
+            return Err(SshError::Transport(
+                "persistent SSH shell epoch space exhausted".to_owned(),
+            ));
+        }
         if !inner.slots.contains_key(&key) && inner.slots.len() >= self.limits.max_sessions {
             return Err(SshError::CapabilityDenied(format!(
                 "persistent SSH shell capacity reached ({} active shells)",
@@ -517,6 +562,14 @@ impl PersistentShellManager {
         expected_epoch: Option<ShellEpoch>,
         cancel: &mut CancelSignal,
     ) -> Result<RemoteShellExecOutcome, SshError> {
+        if self
+            .lock_inner()
+            .is_scope_exhausted(owner_id, &endpoint.host, endpoint.port)
+        {
+            return Err(SshError::Transport(
+                "persistent SSH shell epoch space exhausted".to_owned(),
+            ));
+        }
         if let Some(expected) = expected_epoch {
             if self.epoch(owner_id, endpoint) != expected {
                 return Err(SshError::Cancelled(
@@ -543,6 +596,15 @@ impl PersistentShellManager {
             })?;
 
         let mut guard = slot_arc.lock().await;
+        if self
+            .lock_inner()
+            .is_scope_exhausted(owner_id, &endpoint.host, endpoint.port)
+        {
+            guard.close().await;
+            return Err(SshError::Transport(
+                "persistent SSH shell epoch space exhausted".to_owned(),
+            ));
+        }
         if let Some(expected) = expected_epoch {
             if self.epoch(owner_id, endpoint) != expected {
                 guard.close().await;
@@ -559,60 +621,107 @@ impl PersistentShellManager {
         result
     }
 
-    /// Close all shells belonging to `owner_id` and bump its epoch.
-    pub async fn close_owner(&self, owner_id: &str) {
-        let removed: Vec<Arc<AsyncMutex<PersistentRemoteShell>>> = {
+    /// Close all shells belonging to `owner_id` and bump its epoch (failing closed on `u64::MAX`
+    /// epoch overflow while still closing all active shells).
+    pub async fn close_owner(&self, owner_id: &str) -> Result<(), SshError> {
+        let (removed, overflow) = {
             let mut inner = self.lock_inner();
-            let entry = inner.owner_epochs.entry(owner_id.to_owned()).or_insert(0);
-            *entry = entry.saturating_add(1);
+            let current = inner.owner_epochs.get(owner_id).copied().unwrap_or(0);
+            let overflow = if let Some(next) = current.checked_add(1) {
+                inner.owner_epochs.insert(owner_id.to_owned(), next);
+                false
+            } else {
+                inner.exhausted_owners.insert(owner_id.to_owned());
+                true
+            };
             let keys: Vec<ShellSlotKey> = inner
                 .slots
                 .keys()
                 .filter(|(owner, _, _, _)| owner == owner_id)
                 .cloned()
                 .collect();
-            keys.into_iter()
+            let removed = keys
+                .into_iter()
                 .filter_map(|key| inner.slots.remove(&key).map(|slot| slot.shell))
-                .collect()
+                .collect::<Vec<_>>();
+            (removed, overflow)
         };
         for shell in removed {
             shell.lock().await.close().await;
         }
+        if overflow {
+            return Err(SshError::Transport(
+                "persistent SSH shell owner epoch space exhausted".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
-    /// Close all shells targeting `endpoint`'s `(host, port)` and bump its host epoch.
-    pub async fn close_host(&self, endpoint: &SshEndpoint) {
+    /// Close all shells targeting `endpoint`'s `(host, port)` and bump its host epoch (failing
+    /// closed on `u64::MAX` epoch overflow while still closing all active shells).
+    pub async fn close_host(&self, endpoint: &SshEndpoint) -> Result<(), SshError> {
         let host_key = (endpoint.host.to_ascii_lowercase(), endpoint.port);
-        let removed: Vec<Arc<AsyncMutex<PersistentRemoteShell>>> = {
+        let (removed, overflow) = {
             let mut inner = self.lock_inner();
-            let entry = inner.host_epochs.entry(host_key.clone()).or_insert(0);
-            *entry = entry.saturating_add(1);
+            let current = inner.host_epochs.get(&host_key).copied().unwrap_or(0);
+            let overflow = if let Some(next) = current.checked_add(1) {
+                inner.host_epochs.insert(host_key.clone(), next);
+                false
+            } else {
+                inner.exhausted_hosts.insert(host_key.clone());
+                true
+            };
             let keys: Vec<ShellSlotKey> = inner
                 .slots
                 .keys()
                 .filter(|(_, host, port, _)| (*host == host_key.0) && (*port == host_key.1))
                 .cloned()
                 .collect();
-            keys.into_iter()
+            let removed = keys
+                .into_iter()
                 .filter_map(|key| inner.slots.remove(&key).map(|slot| slot.shell))
-                .collect()
+                .collect::<Vec<_>>();
+            (removed, overflow)
         };
         for shell in removed {
             shell.lock().await.close().await;
         }
+        if overflow {
+            return Err(SshError::Transport(
+                "persistent SSH shell host epoch space exhausted".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
-    /// Close every retained shell and bump the global invalidation epoch.
-    pub async fn close_all(&self) {
-        let removed: Vec<Arc<AsyncMutex<PersistentRemoteShell>>> = {
+    /// Close every retained shell and bump the global invalidation epoch (failing closed on
+    /// `u64::MAX` epoch overflow while still closing all active shells).
+    pub async fn close_all(&self) -> Result<(), SshError> {
+        let (removed, overflow) = {
             let mut inner = self.lock_inner();
-            inner.all_hosts_epoch = inner.all_hosts_epoch.saturating_add(1);
+            let overflow = if let Some(next) = inner.all_hosts_epoch.checked_add(1) {
+                inner.all_hosts_epoch = next;
+                false
+            } else {
+                inner.all_hosts_exhausted = true;
+                true
+            };
             let taken = std::mem::take(&mut inner.slots);
-            taken.into_values().map(|slot| slot.shell).collect()
+            let removed = taken
+                .into_values()
+                .map(|slot| slot.shell)
+                .collect::<Vec<_>>();
+            (removed, overflow)
         };
         for shell in removed {
             shell.lock().await.close().await;
         }
+        if overflow {
+            return Err(SshError::Transport(
+                "persistent SSH shell global epoch space exhausted".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     /// Number of currently retained active shells.
@@ -634,5 +743,66 @@ mod tests {
         let dbg = format!("{state:?}");
         assert!(!dbg.contains("SUPER_SECRET_VALUE"), "{dbg}");
         assert!(dbg.contains("<redacted>"), "{dbg}");
+    }
+
+    #[tokio::test]
+    async fn shell_epoch_overflow_fails_closed_for_owner_host_and_global_scopes() {
+        let ep = SshEndpoint {
+            host: "epoch.example.com".to_owned(),
+            username: None,
+            port: 22,
+            explicit_port: false,
+        };
+
+        // Owner epoch overflow
+        let owner_mgr = PersistentShellManager::new(PersistentShellLimits::default());
+        owner_mgr
+            .lock_inner()
+            .owner_epochs
+            .insert("owner-a".to_owned(), u64::MAX);
+        let owner_err = owner_mgr
+            .close_owner("owner-a")
+            .await
+            .expect_err("owner epoch overflow must fail closed");
+        assert!(matches!(owner_err, SshError::Transport(_)), "{owner_err:?}");
+        let (w1, _r1) = tokio::io::duplex(64);
+        let (_w2, r2) = tokio::io::duplex(64);
+        let dummy1 = PersistentRemoteShell::from_streams(
+            w1,
+            r2,
+            PosixRemoteShell::Sh,
+            PersistentShellLimits::default(),
+        );
+        assert!(
+            matches!(
+                owner_mgr.register_shell("owner-a", &ep, dummy1),
+                Err(SshError::Transport(_))
+            ),
+            "exhausted owner must reject further registration"
+        );
+
+        // Host epoch overflow
+        let host_mgr = PersistentShellManager::new(PersistentShellLimits::default());
+        host_mgr
+            .lock_inner()
+            .host_epochs
+            .insert(("epoch.example.com".to_owned(), 22), u64::MAX);
+        let host_err = host_mgr
+            .close_host(&ep)
+            .await
+            .expect_err("host epoch overflow must fail closed");
+        assert!(matches!(host_err, SshError::Transport(_)), "{host_err:?}");
+
+        // Global epoch overflow
+        let global_mgr = PersistentShellManager::new(PersistentShellLimits::default());
+        global_mgr.lock_inner().all_hosts_epoch = u64::MAX;
+        let global_err = global_mgr
+            .close_all()
+            .await
+            .expect_err("global epoch overflow must fail closed");
+        assert!(
+            matches!(global_err, SshError::Transport(_)),
+            "{global_err:?}"
+        );
     }
 }
