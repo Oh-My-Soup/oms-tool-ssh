@@ -138,22 +138,15 @@ fn main() -> ExitCode {
         .with_transport(transport);
 
     if let Some(cfg_path) = &opts.ssh_config_path {
-        let raw = match std::fs::read_to_string(cfg_path) {
-            Ok(text) => text,
-            Err(err) => {
-                eprintln!(
-                    "oms-tool-ssh: failed reading --ssh-config `{}`: {err}",
-                    cfg_path.display()
-                );
-                return ExitCode::FAILURE;
-            }
-        };
-        match SshConfigFile::parse(&raw, ConfigTrustLevel::TrustedUser) {
+        match SshConfigFile::load_from_file(cfg_path, ConfigTrustLevel::TrustedUser) {
             Ok(parsed) => {
                 config = config.with_ssh_config(parsed);
             }
             Err(err) => {
-                eprintln!("oms-tool-ssh: invalid ssh_config: {err}");
+                eprintln!(
+                    "oms-tool-ssh: failed loading --ssh-config `{}`: {err}",
+                    cfg_path.display()
+                );
                 return ExitCode::FAILURE;
             }
         }

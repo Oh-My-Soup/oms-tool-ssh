@@ -38,12 +38,20 @@ impl SshTool {
             }
         }
 
-        // 1. Validate NetworkConnect (+ optional SecretUse) capabilities against resolved (host, port).
+        // 1. Validate NetworkConnect (+ optional SecretUse) capabilities against resolved (host, port)
+        //    and any ProxyJump hops.
         self.enforce_endpoint_capabilities(
             &target.endpoint,
             &target.auth,
             &invocation.granted_capabilities,
         )?;
+        for jump_hop in &target.proxy_jump {
+            self.enforce_endpoint_capabilities(
+                jump_hop,
+                &crate::auth::AuthMethod::Agent,
+                &invocation.granted_capabilities,
+            )?;
+        }
 
         // 2. Validate all requested + config port forwards BEFORE network connect.
         for fwd in &target.forwards {
@@ -97,6 +105,7 @@ impl SshTool {
             session_name,
             auth,
             forwards: initial_forwards,
+            proxy_jump: _,
         } = target;
 
         // Re-check session-name conflict under the host lock before contacting the remote host.

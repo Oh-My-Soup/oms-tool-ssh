@@ -56,6 +56,16 @@ pub enum SshError {
     /// The connection ended while a remote command ran. It may still run.
     #[error("SSH connection lost: {0}")]
     ConnectionLost(String),
+
+    /// A compare-and-swap (CAS) remote file update observed a different SHA-256 digest.
+    #[error(
+        "CAS hash mismatch for remote path `{path}` (expected {expected}, actual {actual:?}); remote file was not modified"
+    )]
+    CasHashMismatch {
+        path: String,
+        expected: String,
+        actual: Option<String>,
+    },
 }
 
 impl From<SshError> for SdkError {
@@ -76,6 +86,9 @@ impl From<SshError> for SdkError {
             SshError::TimedOut(msg) => SdkError::TimedOut(sanitize_terminal_text(&msg)),
             SshError::ConnectionLost(msg) => {
                 SdkError::ConnectionLost(WireError::ConnectionClosed(sanitize_terminal_text(&msg)))
+            }
+            cas_err @ SshError::CasHashMismatch { .. } => {
+                SdkError::FenceConflict(sanitize_terminal_text(&cas_err.to_string()))
             }
         }
     }

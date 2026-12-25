@@ -371,7 +371,12 @@ impl SshTool {
                 continue;
             }
             cleanup.begin_forward(forward.clone());
-            if let Err(error) = self.config.transport.start_forward(endpoint, forward).await {
+            if let Err(error) = self
+                .config
+                .transport
+                .start_forward_with_policy(endpoint, forward, self.config.forward_policy)
+                .await
+            {
                 cleanup.clear_in_flight_forward();
                 return Err(error);
             }

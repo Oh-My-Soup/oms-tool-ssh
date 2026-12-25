@@ -7,8 +7,12 @@ use oms_sdk::CancelSignal;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    auth::AuthMethod, endpoint::SshEndpoint, error::SshError, host_info::SshHostInfo,
-    known_hosts::PresentedHostKey, security::SshPortForward,
+    auth::AuthMethod,
+    endpoint::SshEndpoint,
+    error::SshError,
+    host_info::SshHostInfo,
+    known_hosts::PresentedHostKey,
+    security::{PortForwardPolicy, SshPortForward},
 };
 
 /// Outcome of a remote command executed over [`crate::SshTransport`].
@@ -52,6 +56,20 @@ pub trait SshTransport: Send + Sync {
         forward: &SshPortForward,
     ) -> Result<(), SshError>;
 
+    /// Start an authorized port-forward tunnel on `endpoint` with an explicit [`PortForwardPolicy`].
+    ///
+    /// Default implementation delegates to [`Self::start_forward`] so existing transports remain
+    /// 100% backwards-compatible.
+    async fn start_forward_with_policy(
+        &self,
+        endpoint: &SshEndpoint,
+        forward: &SshPortForward,
+        policy: PortForwardPolicy,
+    ) -> Result<(), SshError> {
+        let _ = policy;
+        self.start_forward(endpoint, forward).await
+    }
+
     /// Stop an active port-forward tunnel on `endpoint`.
     async fn stop_forward(
         &self,
@@ -69,6 +87,35 @@ pub trait SshTransport: Send + Sync {
         max_output_bytes: usize,
         cancel: &mut CancelSignal,
     ) -> Result<SshExecOutcome, SshError>;
+
+    /// Execute a bounded remote command with optional binary `stdin` bytes (used by CAS file
+    /// transfers).
+    ///
+    /// Default implementation delegates empty `stdin` to [`Self::exec_command`] and fails closed
+    /// on non-empty `stdin` so existing transports remain 100% backwards-compatible.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors `exec_command` with one additive `stdin` byte slice"
+    )]
+    async fn exec_command_with_stdin(
+        &self,
+        endpoint: &SshEndpoint,
+        auth: &AuthMethod,
+        command: &str,
+        stdin: &[u8],
+        timeout: Duration,
+        max_output_bytes: usize,
+        cancel: &mut CancelSignal,
+    ) -> Result<SshExecOutcome, SshError> {
+        if stdin.is_empty() {
+            return self
+                .exec_command(endpoint, auth, command, timeout, max_output_bytes, cancel)
+                .await;
+        }
+        Err(SshError::Transport(
+            "this SSH transport does not support piped stdin transfers".to_owned(),
+        ))
+    }
 
     /// Tear down the SSH connection and all associated tunnels for the host of `endpoint`. Called
     /// after the last session of the host was closed.

@@ -61,6 +61,8 @@ struct CallTarget {
     auth: AuthMethod,
     /// Port forwards that the call opens.
     forwards: Vec<SshPortForward>,
+    /// Optional validated `ProxyJump` hops resolved from `~/.ssh/config`.
+    proxy_jump: Vec<SshEndpoint>,
 }
 
 /// Slot 3 Hardened SSH tool (`oms_sdk::Tool`).
@@ -284,6 +286,7 @@ impl SshTool {
             session_name,
             auth,
             forwards,
+            proxy_jump: cfg_resolved.proxy_jump,
         })
     }
 
@@ -336,6 +339,7 @@ impl SshTool {
             session_name,
             auth,
             forwards,
+            proxy_jump: Vec::new(),
         }))
     }
 }
@@ -397,11 +401,11 @@ impl Tool for SshTool {
                     },
                     "key_handle": {
                         "type": "string",
-                        "description": "connect: opaque SecretHandleId for host-brokered private-key auth (never pass raw keys). The OpenSSH transport does not support this and returns an error."
+                        "description": "connect: opaque SecretHandleId for host-brokered private-key auth (never pass raw keys); requires a configured SshCredentialBroker on the OpenSSH transport."
                     },
                     "password_handle": {
                         "type": "string",
-                        "description": "connect: opaque SecretHandleId for host-brokered password auth (never pass raw passwords). The OpenSSH transport does not support this and returns an error."
+                        "description": "connect: opaque SecretHandleId for host-brokered password auth (never pass raw passwords); requires a configured SshCredentialBroker on the OpenSSH transport."
                     },
                     "compat": {
                         "type": "boolean",
@@ -412,7 +416,7 @@ impl Tool for SshTool {
                             { "type": "string" },
                             { "type": "array", "items": { "type": "string" } }
                         ],
-                        "description": "connect/forward/unforward: port forward spec(s), e.g. `8080:127.0.0.1:80`, `L:8080:localhost:80`, `R:9000:localhost:3000`, `D:1080`. The OpenSSH transport cannot open port forwards and returns an error."
+                        "description": "connect/forward/unforward: port forward spec(s), e.g. `8080:127.0.0.1:80`, `L:8080:localhost:80`, `R:9000:localhost:3000`, `D:1080` (loopback binds and ports >= 1024 enforced by default)."
                     },
                     "forward_type": {
                         "type": "string",
@@ -474,6 +478,10 @@ impl Tool for SshTool {
             });
         }
         capabilities.push(tcp_connect_capability(origin));
+        for jump_hop in &target.proxy_jump {
+            self.check_host_allowed(jump_hop)?;
+            capabilities.push(tcp_connect_capability(jump_hop.network_origin()));
+        }
         for forward in &target.forwards {
             if let Some((host, port)) = forward.remote_target() {
                 capabilities.push(tcp_connect_capability(format!("tcp://{host}:{port}")));

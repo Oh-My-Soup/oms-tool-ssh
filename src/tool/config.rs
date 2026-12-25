@@ -1,11 +1,18 @@
 //! Configuration of the SSH tool and its limits.
 
-use std::{fmt, path::PathBuf, sync::Arc};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use crate::{
+    control_master::{ControlMasterConfig, ControlMasterManager},
+    credential_broker::SshCredentialBroker,
+    error::SshError,
     known_hosts::KnownHostsStore,
     security::PortForwardPolicy,
-    ssh_config::SshConfigFile,
+    ssh_config::{ConfigTrustLevel, SshConfigFile},
     transport::{
         ConfinedOpenSshTransport, OpenSshCommandBuilder, OpenSshExecutionMode, SshTransport,
         installed_client::default_agent,
@@ -125,10 +132,79 @@ impl SshToolConfig {
                 self.workspace_dir.clone(),
                 OpenSshExecutionMode::CleanEnvProcess,
             )
+            .with_forward_policy(self.forward_policy)
             .with_installed_keyscan(),
         );
         self.known_hosts_file = Some(known_hosts_file);
         self
+    }
+
+    /// Configure the installed OpenSSH client with an [`SshCredentialBroker`] for brokered
+    /// `key_handle`/`password_handle` authentication and an optional [`ControlMasterConfig`] for
+    /// multiplexed Unix-domain connections.
+    pub fn with_openssh_client_production(
+        mut self,
+        known_hosts_file: impl Into<PathBuf>,
+        agent_sock: Option<String>,
+        credential_broker: Option<Arc<dyn SshCredentialBroker>>,
+        control_master: Option<ControlMasterConfig>,
+    ) -> Result<Self, SshError> {
+        let known_hosts_file = known_hosts_file.into();
+        let mut builder = OpenSshCommandBuilder::for_installed_client(&known_hosts_file);
+        if let Some(sock) = agent_sock.or_else(|| default_agent().map(str::to_owned)) {
+            builder = builder.with_agent_sock(sock);
+        }
+        let mut transport = ConfinedOpenSshTransport::new(
+            builder,
+            self.workspace_dir.clone(),
+            OpenSshExecutionMode::CleanEnvProcess,
+        )
+        .with_forward_policy(self.forward_policy)
+        .with_installed_keyscan();
+        if let Some(broker) = credential_broker {
+            transport = transport.with_credential_broker(broker);
+        }
+        if let Some(cm_cfg) = control_master {
+            let manager = Arc::new(ControlMasterManager::new(cm_cfg)?);
+            transport = transport.with_control_master(manager);
+        }
+        self.transport = Arc::new(transport);
+        self.known_hosts_file = Some(known_hosts_file);
+        Ok(self)
+    }
+
+    /// Load and parse an SSH configuration file (such as `~/.ssh/config`) under `trust`, rejecting
+    /// or stripping unsafe execution directives (`ProxyCommand`, `LocalCommand`,
+    /// `PermitLocalCommand`) fail-closed.
+    pub fn with_ssh_config_file(
+        mut self,
+        path: impl AsRef<Path>,
+        trust: ConfigTrustLevel,
+    ) -> Result<Self, SshError> {
+        let parsed = SshConfigFile::load_from_file(path, trust)?;
+        self.ssh_config = Some(Arc::new(parsed));
+        Ok(self)
+    }
+
+    /// Load a user `~/.ssh/config` file under [`ConfigTrustLevel::TrustedUser`] when it exists;
+    /// leaves `ssh_config` unchanged when the file does not exist.
+    pub fn with_user_ssh_config_if_present(
+        mut self,
+        path: impl AsRef<Path>,
+    ) -> Result<Self, SshError> {
+        if let Some(parsed) = SshConfigFile::load_user_config_if_present(path)? {
+            self.ssh_config = Some(Arc::new(parsed));
+        }
+        Ok(self)
+    }
+
+    /// Convenience loader for `<home_dir>/.ssh/config` under [`ConfigTrustLevel::TrustedUser`]
+    /// when present.
+    pub fn with_default_user_ssh_config(
+        self,
+        home_dir: impl AsRef<Path>,
+    ) -> Result<Self, SshError> {
+        self.with_user_ssh_config_if_present(home_dir.as_ref().join(".ssh").join("config"))
     }
 
     /// Contact only these hosts, each written as `host` (port 22) or `host:port`.

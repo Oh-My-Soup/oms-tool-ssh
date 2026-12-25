@@ -2,19 +2,26 @@
 //! defenses, dangerous-directive blocking (`ProxyCommand`, `LocalCommand`), and deterministic
 //! mapping of `IdentityFile` paths to opaque [`SecretHandleId`] handles (RFC-0001 v5 §4.3, R19, B5).
 
-use std::fmt;
+use std::{fmt, fs, io, path::Path};
 
 use oms_contracts::SecretHandleId;
 use sha2::{Digest, Sha256};
 
 use crate::{
+    endpoint::{DEFAULT_SSH_PORT, SshEndpoint},
     error::SshError,
     host_glob::host_glob_matches,
     security::{
-        SshForwardType, SshPortForward, parse_port_forward_str, parse_port_str,
-        validate_no_control_chars, validate_ssh_host, validate_ssh_user,
+        ParsedDestination, SshForwardType, SshPortForward, parse_port_forward_str, parse_port_str,
+        parse_ssh_destination, validate_no_control_chars, validate_ssh_host, validate_ssh_user,
     },
 };
+
+/// Maximum supported `~/.ssh/config` file size (512 KiB, CS-37).
+pub const MAX_SSH_CONFIG_BYTES: usize = 512 * 1024;
+
+/// Maximum number of `ProxyJump` hops permitted for a single host resolution (CS-37).
+pub const MAX_PROXY_JUMP_HOPS: usize = 4;
 
 /// Trust provenance of an OpenSSH configuration file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +44,8 @@ pub struct ResolvedHostConfig {
     pub port: Option<u16>,
     pub identity_key_handle: Option<SecretHandleId>,
     pub forwards: Vec<SshPortForward>,
+    /// Validated `ProxyJump` bastion hops (empty when `ProxyJump none` or unspecified).
+    pub proxy_jump: Vec<SshEndpoint>,
 }
 
 impl fmt::Debug for ResolvedHostConfig {
@@ -50,6 +59,7 @@ impl fmt::Debug for ResolvedHostConfig {
                 &self.identity_key_handle.as_ref().map(|_| "[REDACTED]"),
             )
             .field("forwards", &self.forwards)
+            .field("proxy_jump", &self.proxy_jump)
             .finish()
     }
 }
@@ -62,26 +72,98 @@ struct SshConfigBlock {
     port: Option<u16>,
     identity_key_handle: Option<SecretHandleId>,
     forwards: Vec<SshPortForward>,
+    /// `None` = unset; `Some(vec![])` = `ProxyJump none`; `Some(hops)` = parsed jump destinations.
+    proxy_jump: Option<Vec<ParsedDestination>>,
 }
 
 /// Parsed OpenSSH configuration document.
 #[derive(Clone, Default)]
 pub struct SshConfigFile {
     blocks: Vec<SshConfigBlock>,
+    stripped_unsafe_directives: Vec<String>,
 }
 
 impl fmt::Debug for SshConfigFile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SshConfigFile")
             .field("block_count", &self.blocks.len())
+            .field(
+                "stripped_unsafe_directives",
+                &self.stripped_unsafe_directives,
+            )
             .finish()
     }
 }
 
 impl SshConfigFile {
+    /// Load and parse an OpenSSH configuration file from `path` under `trust` with bounded size.
+    pub fn load_from_file(
+        path: impl AsRef<Path>,
+        trust: ConfigTrustLevel,
+    ) -> Result<Self, SshError> {
+        let file_path = path.as_ref();
+        let meta = fs::metadata(file_path).map_err(|error| {
+            SshError::Transport(format!(
+                "cannot stat ssh_config `{}`: {error}",
+                file_path.display()
+            ))
+        })?;
+        if !meta.is_file() {
+            return Err(SshError::InvalidArgument(format!(
+                "ssh_config path `{}` is not a regular file",
+                file_path.display()
+            )));
+        }
+        if meta.len() > MAX_SSH_CONFIG_BYTES as u64 {
+            return Err(SshError::InvalidArgument(format!(
+                "ssh_config `{}` exceeds {MAX_SSH_CONFIG_BYTES} byte limit",
+                file_path.display()
+            )));
+        }
+        let content = fs::read_to_string(file_path).map_err(|error| {
+            SshError::Transport(format!(
+                "cannot read ssh_config `{}`: {error}",
+                file_path.display()
+            ))
+        })?;
+        if content.len() > MAX_SSH_CONFIG_BYTES {
+            return Err(SshError::InvalidArgument(format!(
+                "ssh_config `{}` exceeds {MAX_SSH_CONFIG_BYTES} byte limit",
+                file_path.display()
+            )));
+        }
+        Self::parse(&content, trust)
+    }
+
+    /// Load a user `~/.ssh/config` file under [`ConfigTrustLevel::TrustedUser`] if it exists,
+    /// returning `Ok(None)` when the file does not exist.
+    pub fn load_user_config_if_present(path: impl AsRef<Path>) -> Result<Option<Self>, SshError> {
+        let file_path = path.as_ref();
+        match fs::metadata(file_path) {
+            Ok(_) => Self::load_from_file(file_path, ConfigTrustLevel::TrustedUser).map(Some),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(SshError::Transport(format!(
+                "cannot stat ssh_config `{}`: {error}",
+                file_path.display()
+            ))),
+        }
+    }
+
+    /// Unsafe directives that were stripped/ignored while parsing under
+    /// [`ConfigTrustLevel::TrustedUser`] (e.g. `ProxyCommand`, `LocalCommand`).
+    pub fn stripped_unsafe_directives(&self) -> &[String] {
+        &self.stripped_unsafe_directives
+    }
+
     /// Parse an OpenSSH `config` text under the given [`ConfigTrustLevel`].
     pub fn parse(content: &str, trust: ConfigTrustLevel) -> Result<Self, SshError> {
+        if content.len() > MAX_SSH_CONFIG_BYTES {
+            return Err(SshError::InvalidArgument(format!(
+                "ssh_config content exceeds {MAX_SSH_CONFIG_BYTES} byte limit"
+            )));
+        }
         let mut blocks: Vec<SshConfigBlock> = Vec::new();
+        let mut stripped_unsafe_directives: Vec<String> = Vec::new();
         // Top-level directives prior to the first `Host` block apply globally (`Host *`).
         let mut current = SshConfigBlock {
             patterns: vec!["*".to_owned()],
@@ -90,6 +172,7 @@ impl SshConfigFile {
             port: None,
             identity_key_handle: None,
             forwards: Vec::new(),
+            proxy_jump: None,
         };
         let mut current_has_directives = false;
         let mut in_ignored_match = false;
@@ -118,14 +201,17 @@ impl SshConfigFile {
                 )));
             }
 
-            // Block dangerous command-execution directives!
+            // Block dangerous command-execution & arbitrary-file-include directives!
             if matches!(
                 key.as_str(),
                 "proxycommand"
                     | "localcommand"
                     | "permitlocalcommand"
                     | "knownhostscommand"
-                    | "proxyjump"
+                    | "remotecommand"
+                    | "pkcs11provider"
+                    | "securitykeyprovider"
+                    | "include"
             ) {
                 match trust {
                     ConfigTrustLevel::UntrustedProject => {
@@ -134,7 +220,8 @@ impl SshConfigFile {
                         )));
                     }
                     ConfigTrustLevel::TrustedUser => {
-                        // Ignore dangerous execution directives; never run ProxyCommand/LocalCommand.
+                        // Strip/ignore dangerous execution directives; never run ProxyCommand/LocalCommand.
+                        stripped_unsafe_directives.push(format!("{key_raw} (line {line_no})"));
                         continue;
                     }
                 }
@@ -198,6 +285,7 @@ impl SshConfigFile {
                         port: None,
                         identity_key_handle: None,
                         forwards: Vec::new(),
+                        proxy_jump: None,
                     };
                     current_has_directives = false;
                 }
@@ -263,6 +351,14 @@ impl SshConfigFile {
                     current_has_directives = true;
                 }
 
+                "proxyjump" => {
+                    let parsed_hops = parse_proxy_jump_value(&val, line_no)?;
+                    if current.proxy_jump.is_none() {
+                        current.proxy_jump = Some(parsed_hops);
+                    }
+                    current_has_directives = true;
+                }
+
                 _ => {
                     // Other benign OpenSSH client options (e.g. ServerAliveInterval) are ignored
                     // after passing control-char and leading-`-` validation.
@@ -274,13 +370,17 @@ impl SshConfigFile {
             blocks.push(current);
         }
 
-        Ok(Self { blocks })
+        Ok(Self {
+            blocks,
+            stripped_unsafe_directives,
+        })
     }
 
     /// Resolve an alias or hostname against all matching `Host` blocks using OpenSSH
     /// first-match-wins semantics.
     pub fn resolve(&self, query_host: &str) -> ResolvedHostConfig {
         let mut out = ResolvedHostConfig::default();
+        let mut raw_proxy_jump: Option<Vec<ParsedDestination>> = None;
         for block in &self.blocks {
             if host_patterns_match(&block.patterns, query_host) {
                 if out.hostname.is_none() {
@@ -298,6 +398,9 @@ impl SshConfigFile {
                     out.identity_key_handle
                         .clone_from(&block.identity_key_handle);
                 }
+                if raw_proxy_jump.is_none() {
+                    raw_proxy_jump.clone_from(&block.proxy_jump);
+                }
                 for fwd in &block.forwards {
                     if !out.forwards.contains(fwd) {
                         out.forwards.push(fwd.clone());
@@ -305,7 +408,75 @@ impl SshConfigFile {
                 }
             }
         }
+
+        if let Some(hops) = raw_proxy_jump {
+            let mut visited = vec![query_host.to_ascii_lowercase()];
+            out.proxy_jump = self.resolve_proxy_jump_hops(&hops, &mut visited);
+        }
+
         out
+    }
+
+    fn resolve_proxy_jump_hops(
+        &self,
+        hops: &[ParsedDestination],
+        visited: &mut Vec<String>,
+    ) -> Vec<SshEndpoint> {
+        let mut resolved = Vec::with_capacity(hops.len());
+        for hop in hops {
+            if resolved.len() >= MAX_PROXY_JUMP_HOPS {
+                break;
+            }
+            let hop_key = hop.host.to_ascii_lowercase();
+            let (host, user, port, explicit_port) = if visited.contains(&hop_key) {
+                (
+                    hop.host.clone(),
+                    hop.username.clone(),
+                    hop.port.unwrap_or(DEFAULT_SSH_PORT),
+                    hop.port.is_some(),
+                )
+            } else {
+                visited.push(hop_key);
+                let alias_cfg = self.resolve_basic_fields(&hop.host);
+                let host = alias_cfg.0.unwrap_or_else(|| hop.host.clone());
+                let user = hop.username.clone().or(alias_cfg.1);
+                let explicit_port = hop.port.is_some() || alias_cfg.2.is_some();
+                let port = hop.port.or(alias_cfg.2).unwrap_or(DEFAULT_SSH_PORT);
+                (host, user, port, explicit_port)
+            };
+            resolved.push(SshEndpoint {
+                host,
+                username: user,
+                port,
+                explicit_port,
+            });
+        }
+        resolved
+    }
+
+    fn resolve_basic_fields(
+        &self,
+        query_host: &str,
+    ) -> (Option<String>, Option<String>, Option<u16>) {
+        let mut hostname = None;
+        let mut user = None;
+        let mut port = None;
+        for block in &self.blocks {
+            if host_patterns_match(&block.patterns, query_host) {
+                if hostname.is_none() {
+                    if let Some(hn) = &block.hostname {
+                        hostname = Some(expand_hostname_tokens(hn, query_host));
+                    }
+                }
+                if user.is_none() {
+                    user.clone_from(&block.user);
+                }
+                if port.is_none() {
+                    port = block.port;
+                }
+            }
+        }
+        (hostname, user, port)
     }
 
     /// Return concrete (non-wildcard) host aliases declared in `Host` blocks.
@@ -461,6 +632,34 @@ fn tokenize_whitespace_or_quotes(input: &str) -> Result<Vec<String>, SshError> {
         tokens.push(cur);
     }
     Ok(tokens)
+}
+
+fn parse_proxy_jump_value(val: &str, line_no: usize) -> Result<Vec<ParsedDestination>, SshError> {
+    let trimmed = val.trim();
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Ok(Vec::new());
+    }
+    let mut hops = Vec::new();
+    for raw_hop in trimmed.split(',') {
+        let hop_str = raw_hop.trim();
+        if hop_str.is_empty() {
+            return Err(SshError::InvalidArgument(format!(
+                "empty ProxyJump hop on ssh_config line {line_no}"
+            )));
+        }
+        if hops.len() >= MAX_PROXY_JUMP_HOPS {
+            return Err(SshError::InvalidArgument(format!(
+                "ProxyJump on ssh_config line {line_no} exceeds maximum of {MAX_PROXY_JUMP_HOPS} hops"
+            )));
+        }
+        hops.push(parse_ssh_destination(hop_str)?);
+    }
+    if hops.is_empty() {
+        return Err(SshError::InvalidArgument(format!(
+            "ProxyJump on ssh_config line {line_no} requires at least one jump host or `none`"
+        )));
+    }
+    Ok(hops)
 }
 
 fn host_patterns_match(patterns: &[String], candidate: &str) -> bool {
