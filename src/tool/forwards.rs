@@ -219,6 +219,44 @@ impl SshTool {
         })
     }
 
+    /// Take `forward` off the session at once if a sibling session on the same route still uses it.
+    /// Without a sibling the session keeps it listed until the transport has stopped it.
+    fn detach_shared_forward(
+        &self,
+        target_name: &str,
+        instance_id: SessionInstanceId,
+        route: TransportRoute<'_>,
+        forward: &SshPortForward,
+    ) -> Result<UnforwardStep, SshError> {
+        let mut state = self.lock_state();
+        let Some(rec) = state
+            .sessions
+            .get(target_name)
+            .filter(|rec| rec.instance_id == instance_id)
+        else {
+            return Err(SshError::NotFound(format!(
+                "SSH session `{target_name}` closed concurrently"
+            )));
+        };
+        if !rec.forwards.contains(forward) {
+            return Ok(UnforwardStep::AlreadyRemoved);
+        }
+
+        let is_shared = state.sessions.iter().any(|(name, session)| {
+            name != target_name
+                && self.session_shares_forward_route(session, route)
+                && session.forwards.contains(forward)
+        });
+        if !is_shared {
+            return Ok(UnforwardStep::StopOnTransport);
+        }
+
+        if let Some(rec) = state.sessions.get_mut(target_name) {
+            rec.forwards.retain(|active| active != forward);
+        }
+        Ok(UnforwardStep::DetachedShared)
+    }
+
     async fn unforward_with_host_lock(
         &self,
         _host_guard: &HostLockGuard,
@@ -249,37 +287,7 @@ impl SshTool {
 
         let mut removed_count: usize = 0;
         for fwd in &to_stop {
-            let action = {
-                let mut state = self.lock_state();
-                let Some(rec) = state
-                    .sessions
-                    .get(target_name)
-                    .filter(|rec| rec.instance_id == instance_id)
-                else {
-                    return Err(SshError::NotFound(format!(
-                        "SSH session `{target_name}` closed concurrently"
-                    )));
-                };
-                if rec.forwards.contains(fwd) {
-                    let shared = state.sessions.iter().any(|(name, session)| {
-                        name != target_name
-                            && self.session_shares_forward_route(session, route)
-                            && session.forwards.contains(fwd)
-                    });
-                    if shared {
-                        if let Some(rec) = state.sessions.get_mut(target_name) {
-                            rec.forwards.retain(|active| active != fwd);
-                        }
-                        UnforwardStep::DetachedShared
-                    } else {
-                        UnforwardStep::StopOnTransport
-                    }
-                } else {
-                    UnforwardStep::AlreadyRemoved
-                }
-            };
-
-            match action {
+            match self.detach_shared_forward(target_name, instance_id, route, fwd)? {
                 UnforwardStep::AlreadyRemoved => {}
                 UnforwardStep::DetachedShared => {
                     removed_count = removed_count.saturating_add(1);
