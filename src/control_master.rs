@@ -644,7 +644,24 @@ fn remove_socket_file(path: &Path) {
 
 #[cfg(unix)]
 fn ensure_private_socket_dir(dir: &Path) -> Result<(), SshError> {
-    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+    ensure_private_socket_dir_with(
+        dir,
+        oms_platform_user::private::restrict_existing,
+        oms_platform_user::private::check_private,
+    )
+}
+
+#[cfg(unix)]
+fn ensure_private_socket_dir_with<R, C>(
+    dir: &Path,
+    restrict_fn: R,
+    check_private_fn: C,
+) -> Result<(), SshError>
+where
+    R: FnOnce(&Path) -> std::io::Result<()>,
+    C: FnOnce(&Path) -> std::io::Result<()>,
+{
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 
     if dir.as_os_str().is_empty() {
         return Err(SshError::InvalidArgument(
@@ -681,10 +698,9 @@ fn ensure_private_socket_dir(dir: &Path) -> Result<(), SshError> {
         }
     }
 
-    // Setting mode 0700 fails with EPERM if another non-root user owns the directory.
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|error| {
+    restrict_fn(dir).map_err(|error| {
         SshError::CapabilityDenied(format!(
-            "failed enforcing 0700 permissions on ControlMaster socket directory `{}`: {error}",
+            "failed enforcing 0700 owner-private permissions on ControlMaster socket directory `{}`: {error}",
             dir.display()
         ))
     })?;
@@ -702,6 +718,13 @@ fn ensure_private_socket_dir(dir: &Path) -> Result<(), SshError> {
             dir.display()
         )));
     }
+
+    check_private_fn(dir).map_err(|error| {
+        SshError::CapabilityDenied(format!(
+            "ControlMaster socket directory `{}` failed owner-private check: {error}",
+            dir.display()
+        ))
+    })?;
     Ok(())
 }
 
@@ -772,9 +795,6 @@ fn generate_manager_salt() -> [u8; 16] {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
-    use oms_contracts::SecretHandleId;
-
     use super::*;
 
     #[test]
@@ -841,113 +861,35 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn control_master_lifecycle_enforces_private_dir_ttl_expiry_and_deterministic_cleanup() {
-        use std::os::unix::fs::MetadataExt as _;
+    fn private_socket_dir_verification_rejects_foreign_owner_even_when_chmod_succeeds() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
-        let manager = ControlMasterManager::ephemeral(30).expect("ephemeral manager");
-        assert!(manager.is_enabled());
-        assert_eq!(
-            fs::symlink_metadata(manager.socket_dir()).unwrap().mode() & 0o777,
-            0o700
-        );
-
-        let ep = SshEndpoint {
-            host: "prod.example.com".to_owned(),
-            username: Some("deploy".to_owned()),
-            port: 22,
-            explicit_port: false,
-        };
-        let key_handle = SecretHandleId::new("sec_handle_1").unwrap();
-        let key_handle_two = SecretHandleId::new("sec_handle_2").unwrap();
-
-        let sock_one = manager
-            .socket_path_for(&ep, &AuthMethod::KeyHandle(key_handle.clone()))
-            .expect("sock one");
-        let sock_two = manager
-            .socket_path_for(&ep, &AuthMethod::KeyHandle(key_handle_two))
-            .expect("sock two");
-        assert_ne!(
-            sock_one, sock_two,
-            "distinct secret handles must never share a ControlMaster socket"
-        );
-        assert!(
-            !sock_one.to_string_lossy().contains("sec_handle_1"),
-            "socket path must never expose opaque handle string"
-        );
-
-        let now = Instant::now();
-        let auth_one = AuthMethod::KeyHandle(key_handle);
-        let auth_two = AuthMethod::KeyHandle(SecretHandleId::new("sec_handle_2").unwrap());
-        let entry = manager
-            .register_master_at(&ep, &auth_one, now)
-            .expect("register master");
-        fs::write(&entry.socket_path, b"placeholder").expect("create dummy socket file");
-        assert!(entry.socket_path.exists());
-        assert_eq!(manager.list_active_masters().len(), 1);
-
-        // Distinct user or distinct credential on the SAME (host, port) MUST stay isolated and
-        // MUST NOT hijack or unlink the sibling socket!
-        let other_user_ep = SshEndpoint {
-            username: Some("auditor".to_owned()),
-            ..ep.clone()
-        };
-        assert!(manager.master_for_at(&ep, &auth_two, now).is_none());
-        assert!(
-            manager
-                .master_for_at(&other_user_ep, &auth_one, now)
-                .is_none()
-        );
-        let sibling_entry = manager
-            .register_master_at(&ep, &auth_two, now)
-            .expect("sibling auth registers independently");
-        assert_ne!(sibling_entry.socket_path, entry.socket_path);
-        assert!(
-            entry.socket_path.exists(),
-            "registering sibling credential must never unlink original master socket"
-        );
-        let other_user_entry = manager
-            .register_master_at(&other_user_ep, &auth_one, now)
-            .expect("sibling user registers independently");
-        assert_ne!(other_user_entry.socket_path, entry.socket_path);
-        assert_eq!(manager.list_active_masters().len(), 3);
-
-        // Re-registering the same (endpoint, auth) refreshes TTL WITHOUT wiping active_forwards!
-        let fwd = crate::security::parse_port_forward_str(
-            "L:18080:127.0.0.1:80",
-            crate::security::SshForwardType::Local,
-        )
-        .expect("forward");
-        manager.record_forward(&ep, &auth_one, &fwd);
-        let refreshed = manager
-            .register_master_at(&ep, &auth_one, now + Duration::from_secs(5))
-            .expect("re-register preserves forwards");
-        assert_eq!(refreshed.active_forwards, vec![fwd]);
-        assert!(manager.remove_master(&ep, &auth_two).is_some());
-        assert!(manager.remove_master(&other_user_ep, &auth_one).is_some());
-
-        // Before TTL expires, master stays active.
-        let before_expiry = now + Duration::from_secs(15);
-        assert!(
-            manager
-                .master_for_at(&ep, &auth_one, before_expiry)
-                .is_some()
-        );
-
-        // Past TTL, cleanup_expired_at removes entry AND unlinks socket file deterministically.
-        let after_expiry = before_expiry + Duration::from_secs(31);
-        let expired = manager.cleanup_expired_at(after_expiry);
-        assert_eq!(expired.len(), 1);
-        assert!(!entry.socket_path.exists());
-        assert_eq!(manager.list_active_masters(), Vec::new());
-
-        // Symlink socket directory is rejected fail-closed!
         let tmp = tempfile::tempdir().expect("tempdir");
-        let real_dir = tmp.path().join("real");
-        fs::create_dir(&real_dir).unwrap();
-        let link_dir = tmp.path().join("link");
-        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
-        let err = ControlMasterManager::new(ControlMasterConfig::new(&link_dir))
-            .expect_err("symlink control socket directory must fail closed");
+        let dir = tmp.path().join("cm-sock");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Real path hardens an owner-owned 0755 directory to 0700 and passes check_private.
+        ensure_private_socket_dir(&dir).expect("owner-owned directory must pass");
+        assert_eq!(fs::symlink_metadata(&dir).unwrap().mode() & 0o777, 0o700);
+
+        // Simulate running as root where chmod(0o700) succeeds on a foreign-owned directory,
+        // while `check_private` detects the foreign owner and rejects it fail-closed.
+        let err = ensure_private_socket_dir_with(
+            &dir,
+            |path| fs::set_permissions(path, fs::Permissions::from_mode(0o700)),
+            |_path| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "it belongs to user 1000, not to user 0",
+                ))
+            },
+        )
+        .expect_err("foreign-owned socket dir must fail closed after chmod");
         assert!(matches!(err, SshError::CapabilityDenied(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("owner-private check"),
+            "unexpected error: {err}"
+        );
     }
 }

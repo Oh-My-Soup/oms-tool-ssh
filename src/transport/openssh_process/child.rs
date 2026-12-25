@@ -185,7 +185,6 @@ pub(super) struct ActiveTunnel {
 #[derive(Default)]
 pub(super) struct ExtraConfinementAccess<'a> {
     pub(super) read_only_dirs: Vec<&'a Path>,
-    pub(super) read_write_dirs: Vec<&'a Path>,
     pub(super) executable_files: Vec<&'a Path>,
     pub(super) allow_subprocess: bool,
 }

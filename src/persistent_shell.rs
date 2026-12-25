@@ -495,6 +495,21 @@ impl PersistentShellManager {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn remove_slot_if_same(
+        &self,
+        key: &ShellSlotKey,
+        slot_arc: &Arc<AsyncMutex<PersistentRemoteShell>>,
+    ) {
+        let mut inner = self.lock_inner();
+        if inner
+            .slots
+            .get(key)
+            .is_some_and(|slot| Arc::ptr_eq(&slot.shell, slot_arc))
+        {
+            drop(inner.slots.remove(key));
+        }
+    }
+
     /// Snapshot the current monotonic invalidation epoch for `(owner_id, endpoint)`.
     pub fn epoch(&self, owner_id: &str, endpoint: &SshEndpoint) -> ShellEpoch {
         let inner = self.lock_inner();
@@ -601,6 +616,8 @@ impl PersistentShellManager {
             .is_scope_exhausted(owner_id, &endpoint.host, endpoint.port)
         {
             guard.close().await;
+            drop(guard);
+            self.remove_slot_if_same(&key, &slot_arc);
             return Err(SshError::Transport(
                 "persistent SSH shell epoch space exhausted".to_owned(),
             ));
@@ -608,6 +625,8 @@ impl PersistentShellManager {
         if let Some(expected) = expected_epoch {
             if self.epoch(owner_id, endpoint) != expected {
                 guard.close().await;
+                drop(guard);
+                self.remove_slot_if_same(&key, &slot_arc);
                 return Err(SshError::Cancelled(
                     "persistent remote SSH shell epoch invalidated before execution".to_owned(),
                 ));
@@ -616,7 +635,7 @@ impl PersistentShellManager {
         let result = guard.execute(command, timeout, cancel).await;
         if guard.is_closed() {
             drop(guard);
-            drop(self.lock_inner().slots.remove(&key));
+            self.remove_slot_if_same(&key, &slot_arc);
         }
         result
     }

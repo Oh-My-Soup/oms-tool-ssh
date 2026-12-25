@@ -299,11 +299,25 @@ impl ConfinedOpenSshTransport {
         }
     }
 
+    pub(super) fn reject_control_master_if_os_confined(&self) -> Result<(), SshError> {
+        if self.mode == OpenSshExecutionMode::OsConfined
+            && self
+                .control_master
+                .as_ref()
+                .is_some_and(|manager| manager.is_enabled())
+        {
+            return Err(SshError::CapabilityDenied(
+                "ControlMaster multiplexing is unsupported in OpenSshExecutionMode::OsConfined because OS confinement forbids Unix socket creation and terminates background process trees on exit"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     fn build_extra_access<'a>(
         &'a self,
         credential_guard: Option<&'a EphemeralCredentialGuard>,
         askpass_program: Option<&'a Path>,
-        control_socket_dir: Option<&'a Path>,
         has_proxy_jump: bool,
     ) -> ExtraConfinementAccess<'a> {
         let mut extra = ExtraConfinementAccess::default();
@@ -312,6 +326,25 @@ impl ConfinedOpenSshTransport {
         }
         if let Some(program) = askpass_program {
             extra.executable_files.push(program);
+            #[cfg(unix)]
+            {
+                // Ephemeral askpass.sh uses `#!/bin/sh`, so OS confinement must permit executing
+                // the POSIX shell interpreter alongside the helper script itself.
+                extra.executable_files.push(Path::new("/bin/sh"));
+            }
+            #[cfg(target_os = "macos")]
+            {
+                // macOS `/bin/sh` reads `/private/var/select/sh` and re-execs the selected shell.
+                if Path::new("/private/var/select").exists() {
+                    extra.read_only_dirs.push(Path::new("/private/var/select"));
+                }
+                for shell_bin in ["/bin/bash", "/bin/dash", "/bin/zsh"] {
+                    let shell_path = Path::new(shell_bin);
+                    if shell_path.exists() {
+                        extra.executable_files.push(shell_path);
+                    }
+                }
+            }
             extra.allow_subprocess = true;
         }
         if has_proxy_jump {
@@ -321,13 +354,35 @@ impl ConfinedOpenSshTransport {
                 extra.executable_files.push(self.builder.ssh_program());
             }
         }
-        if let Some(socket_dir) = control_socket_dir {
-            extra.read_write_dirs.push(socket_dir);
-        }
         if self.builder.known_hosts_file().exists() {
             extra.read_only_dirs.push(self.builder.known_hosts_file());
         }
         extra
+    }
+
+    fn build_confinement_policy(
+        &self,
+        built: &BuiltOpenSshCommand,
+        extra: &ExtraConfinementAccess<'_>,
+    ) -> Result<ConfinementPolicy, SshError> {
+        self.reject_control_master_if_os_confined()?;
+        let canon_workspace =
+            fs::canonicalize(&self.workspace_dir).unwrap_or_else(|_| self.workspace_dir.clone());
+        let mut policy = ConfinementPolicy::new(&built.program, "oms-tool-ssh")
+            .with_read_only_path(&canon_workspace)
+            .with_working_dir(&canon_workspace)
+            .with_allowed_env(built.clean_env.clone())
+            .with_allow_network(true)
+            .with_allow_subprocess(extra.allow_subprocess);
+        for ro_dir in &extra.read_only_dirs {
+            policy = policy.with_read_only_path(*ro_dir);
+        }
+        if !extra.executable_files.is_empty() {
+            policy = policy.with_executable_paths(
+                extra.executable_files.iter().map(|path| (*path).to_owned()),
+            );
+        }
+        Ok(policy)
     }
 
     fn spawn_child(
@@ -351,25 +406,7 @@ impl ConfinedOpenSshTransport {
                 Ok(SpawnedChild::CleanEnv(tree))
             }
             OpenSshExecutionMode::OsConfined => {
-                let canon_workspace = fs::canonicalize(&self.workspace_dir)
-                    .unwrap_or_else(|_| self.workspace_dir.clone());
-                let mut policy = ConfinementPolicy::new(&built.program, "oms-tool-ssh")
-                    .with_read_only_path(&canon_workspace)
-                    .with_working_dir(&canon_workspace)
-                    .with_allowed_env(built.clean_env.clone())
-                    .with_allow_network(true)
-                    .with_allow_subprocess(extra.allow_subprocess);
-                for ro_dir in &extra.read_only_dirs {
-                    policy = policy.with_read_only_path(*ro_dir);
-                }
-                for rw_dir in &extra.read_write_dirs {
-                    policy = policy.with_read_write_path(*rw_dir);
-                }
-                if !extra.executable_files.is_empty() {
-                    policy = policy.with_executable_paths(
-                        extra.executable_files.iter().map(|path| (*path).to_owned()),
-                    );
-                }
+                let policy = self.build_confinement_policy(built, extra)?;
                 let child = spawn_confined_with_stdio(
                     &policy,
                     built.args.iter().map(String::as_str),
@@ -509,7 +546,6 @@ impl ConfinedOpenSshTransport {
         let extra = self.build_extra_access(
             cred_guard.as_ref(),
             askpass_cfg.as_ref().map(|cfg| cfg.program.as_path()),
-            None,
             !proxy_jump.is_empty(),
         );
         let mut child = self.spawn_child(&built, StdioConfig::Piped, &extra)?;
@@ -542,16 +578,116 @@ mod tests {
         let transport =
             ConfinedOpenSshTransport::new(builder, tmp.path(), OpenSshExecutionMode::OsConfined);
 
-        let without_jump = transport.build_extra_access(None, None, None, false);
+        let without_jump = transport.build_extra_access(None, None, false);
         assert!(
             !without_jump.allow_subprocess,
             "without askpass or ProxyJump, OsConfined must deny subprocesses"
         );
 
-        let with_jump = transport.build_extra_access(None, None, None, true);
+        let with_jump = transport.build_extra_access(None, None, true);
         assert!(
             with_jump.allow_subprocess,
             "non-empty ProxyJump must enable allow_subprocess in OsConfined mode for ssh -W"
         );
+    }
+
+    #[test]
+    fn os_confined_askpass_grants_posix_shell_and_keeps_policy_read_only() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let kh_path = tmp.path().join("known_hosts");
+        let builder = OpenSshCommandBuilder::new("/usr/bin/ssh", &kh_path);
+        let transport =
+            ConfinedOpenSshTransport::new(builder, tmp.path(), OpenSshExecutionMode::OsConfined);
+
+        let password =
+            crate::credential_broker::BrokeredPassword::new("confined-secret".to_owned())
+                .expect("valid password");
+        let guard =
+            EphemeralCredentialGuard::materialize_password(&password).expect("materialize askpass");
+        let askpass = guard.askpass_config().expect("askpass config");
+
+        let extra =
+            transport.build_extra_access(Some(&guard), Some(askpass.program.as_path()), false);
+        assert!(extra.allow_subprocess);
+        assert!(extra.executable_files.contains(&askpass.program.as_path()));
+        #[cfg(unix)]
+        assert!(
+            extra.executable_files.contains(&Path::new("/bin/sh")),
+            "askpass.sh uses #!/bin/sh so OsConfined must authorize executing /bin/sh"
+        );
+
+        let built = BuiltOpenSshCommand {
+            program: PathBuf::from("/usr/bin/ssh"),
+            args: Vec::new(),
+            clean_env: Vec::new(),
+        };
+        let policy = transport
+            .build_confinement_policy(&built, &extra)
+            .expect("build confinement policy");
+        assert!(policy.allow_subprocess);
+        assert!(policy.executable_paths.contains(&askpass.program));
+        #[cfg(unix)]
+        assert!(policy.executable_paths.contains(&PathBuf::from("/bin/sh")));
+        assert!(
+            policy
+                .read_only_paths
+                .contains(&guard.private_dir().to_path_buf())
+        );
+        assert!(
+            policy.read_write_paths.is_empty(),
+            "OsConfined ssh policy must never open read-write directories"
+        );
+        assert_eq!(
+            policy.rlimits.max_file_size_bytes,
+            Some(0),
+            "OsConfined ssh policy must keep RLIMIT_FSIZE at zero"
+        );
+    }
+
+    #[test]
+    fn os_confined_rejects_enabled_control_master_and_allows_disabled_control_master() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let kh_path = tmp.path().join("known_hosts");
+        let built = BuiltOpenSshCommand {
+            program: PathBuf::from("/usr/bin/ssh"),
+            args: Vec::new(),
+            clean_env: Vec::new(),
+        };
+
+        let disabled_cm = Arc::new(
+            ControlMasterManager::new(
+                crate::control_master::ControlMasterConfig::new(tmp.path().join("disabled-cm"))
+                    .with_enabled(false),
+            )
+            .expect("disabled control master"),
+        );
+        let disabled_transport = ConfinedOpenSshTransport::new(
+            OpenSshCommandBuilder::new("/usr/bin/ssh", &kh_path),
+            tmp.path(),
+            OpenSshExecutionMode::OsConfined,
+        )
+        .with_control_master(disabled_cm);
+        let extra = disabled_transport.build_extra_access(None, None, false);
+        let policy = disabled_transport
+            .build_confinement_policy(&built, &extra)
+            .expect("disabled ControlMaster must remain allowed in OsConfined");
+        assert_eq!(policy.read_write_paths, Vec::<PathBuf>::new());
+        assert_eq!(policy.rlimits.max_file_size_bytes, Some(0));
+
+        #[cfg(unix)]
+        {
+            let enabled_cm =
+                Arc::new(ControlMasterManager::ephemeral(60).expect("enabled control master"));
+            let confined_with_cm = ConfinedOpenSshTransport::new(
+                OpenSshCommandBuilder::new("/usr/bin/ssh", &kh_path),
+                tmp.path(),
+                OpenSshExecutionMode::OsConfined,
+            )
+            .with_control_master(enabled_cm);
+            let err = confined_with_cm
+                .build_confinement_policy(&built, &ExtraConfinementAccess::default())
+                .expect_err("enabled ControlMaster must fail closed in OsConfined");
+            assert!(matches!(err, SshError::CapabilityDenied(_)), "{err:?}");
+        }
     }
 }

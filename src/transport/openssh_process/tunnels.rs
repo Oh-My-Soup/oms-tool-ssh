@@ -31,6 +31,7 @@ impl ConfinedOpenSshTransport {
         policy: PortForwardPolicy,
     ) -> Result<(), SshError> {
         enforce_port_forward_policy(forward, policy, false, &[])?;
+        self.reject_control_master_if_os_confined()?;
 
         let id = host_id(endpoint);
         let auth = match explicit_auth {
@@ -87,8 +88,7 @@ impl ConfinedOpenSshTransport {
                         ..OpenSshCommandOptions::default()
                     };
                     let built = self.builder.build_with_options(endpoint, &auth, &options)?;
-                    let extra =
-                        self.build_extra_access(None, None, Some(manager.socket_dir()), false);
+                    let extra = self.build_extra_access(None, None, false);
                     let outcome = self
                         .spawn_and_capture(
                             &built,
@@ -153,7 +153,6 @@ impl ConfinedOpenSshTransport {
         let extra = self.build_extra_access(
             cred_guard.as_ref(),
             askpass_cfg.as_ref().map(|cfg| cfg.program.as_path()),
-            None,
             !proxy_jump.is_empty(),
         );
         let mut child = self.spawn_child(&built, StdioConfig::NullStdinPipedOutputs, &extra)?;
@@ -218,6 +217,7 @@ impl ConfinedOpenSshTransport {
                 Ok(())
             }
             TunnelKind::ControlMasterManaged { socket_path } => {
+                self.reject_control_master_if_os_confined()?;
                 let forwards = [tunnel.forward.clone()];
                 let options = OpenSshCommandOptions {
                     forwards: &forwards,
@@ -231,14 +231,7 @@ impl ConfinedOpenSshTransport {
                 let built =
                     self.builder
                         .build_with_options(&tunnel.endpoint, &tunnel.auth, &options)?;
-                let extra = self.build_extra_access(
-                    None,
-                    None,
-                    self.control_master
-                        .as_ref()
-                        .map(|manager| manager.socket_dir()),
-                    false,
-                );
+                let extra = self.build_extra_access(None, None, false);
                 let outcome = self
                     .spawn_and_capture(
                         &built,
@@ -275,9 +268,9 @@ impl ConfinedOpenSshTransport {
         &self,
         endpoint: &SshEndpoint,
         socket_path: &Path,
-        socket_dir: &Path,
         timeout: Duration,
     ) -> Result<(), SshError> {
+        self.reject_control_master_if_os_confined()?;
         let options = OpenSshCommandOptions {
             control_master: ControlMasterArgMode::ControlOp {
                 command: ControlCommand::Exit,
@@ -288,7 +281,7 @@ impl ConfinedOpenSshTransport {
         let built = self
             .builder
             .build_with_options(endpoint, &AuthMethod::Agent, &options)?;
-        let extra = self.build_extra_access(None, None, Some(socket_dir), false);
+        let extra = self.build_extra_access(None, None, false);
         let outcome = self
             .spawn_and_capture(
                 &built,

@@ -138,7 +138,19 @@ impl TrampPath {
         )))
     }
 
-    fn parse_tramp(input: &str) -> Result<Self, SshError> {
+    pub(crate) fn parse_tramp(input: &str) -> Result<Self, SshError> {
+        if input.is_empty() {
+            return Err(SshError::InvalidArgument(
+                "SSH/TRAMP path must not be empty".to_owned(),
+            ));
+        }
+        if input.len() > MAX_TRAMP_PATH_LEN {
+            return Err(SshError::InvalidArgument(format!(
+                "SSH/TRAMP path exceeds {MAX_TRAMP_PATH_LEN} byte limit"
+            )));
+        }
+        validate_no_control_chars(input, "SSH/TRAMP path")?;
+
         let after_prefix = input
             .strip_prefix("/ssh:")
             .or_else(|| input.strip_prefix("/SSH:"))
@@ -199,32 +211,36 @@ impl TrampPath {
             ));
         }
 
-        // Catch unbracketed IPv6 like `/ssh:2001:db8::1:/etc/hosts` before misparsing the second segment.
+        // Catch password-style userinfo (`/ssh:user:pass@host:/path`) and unbracketed IPv6
+        // (`/ssh:2001:db8::1:/etc/hosts`, `/ssh:user@2001:db8::1:/etc/hosts`) before misparsing.
         let before_slash = remote_raw
             .split_once('/')
             .map_or(remote_raw, |(head, _)| head);
+        if !destination.contains('@') && before_slash.contains('@') {
+            return Err(SshError::RawSecretRejected(
+                "passwords are forbidden in TRAMP SSH paths (R19)".to_owned(),
+            ));
+        }
         if !destination.contains('[') && before_slash.contains(':') {
-            if !destination.contains('@') && before_slash.contains('@') {
-                return Err(SshError::RawSecretRejected(
-                    "passwords are forbidden in TRAMP SSH paths (R19)".to_owned(),
-                ));
-            }
-            let maybe_ipv6 = format!("{destination}:{}", before_slash.trim_end_matches(':'));
-            if maybe_ipv6
-                .chars()
-                .all(|ch| ch.is_ascii_hexdigit() || ch == ':' || ch == '.')
-            {
+            let dest_host = destination
+                .split_once('@')
+                .map_or(destination, |(_, host_part)| host_part);
+            let (ipv6_tail, _) = before_slash.rsplit_once(':').unwrap_or((before_slash, ""));
+            let ipv6_tail_no_port = ipv6_tail
+                .split_once('#')
+                .map_or(ipv6_tail, |(host_part, _)| host_part);
+            let maybe_ipv6 = format!("{dest_host}:{ipv6_tail_no_port}");
+            let looks_like_ipv6 = maybe_ipv6.parse::<std::net::Ipv6Addr>().is_ok()
+                || (maybe_ipv6.matches(':').count() >= 2
+                    && maybe_ipv6
+                        .chars()
+                        .all(|ch| ch.is_ascii_hexdigit() || ch == ':' || ch == '.'));
+            if looks_like_ipv6 {
                 return Err(SshError::InvalidArgument(
                     "unbracketed IPv6 address in TRAMP authority; use `/ssh:[::1]:/path`"
                         .to_owned(),
                 ));
             }
-        }
-        // Catch password-style userinfo `/ssh:user:pass@host:/path`.
-        if !destination.contains('@') && before_slash.contains('@') {
-            return Err(SshError::RawSecretRejected(
-                "passwords are forbidden in TRAMP SSH paths (R19)".to_owned(),
-            ));
         }
 
         let (username, host_and_port) = match destination.split_once('@') {
@@ -284,6 +300,18 @@ impl TrampPath {
             remote_path,
             home_relative,
         })
+    }
+
+    /// Convert this validated [`TrampPath`] into a [`ParsedSshUri`] preserving canonical authority.
+    pub(crate) fn into_parsed_uri(self) -> ParsedSshUri {
+        ParsedSshUri {
+            raw_authority: self.raw_authority,
+            host_or_session: self.host,
+            username: self.username,
+            port: self.port,
+            remote_path: self.remote_path,
+            home_relative: self.home_relative,
+        }
     }
 
     /// Construct a strictly validated [`TrampPath`] from a [`ParsedSshUri`].

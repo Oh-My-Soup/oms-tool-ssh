@@ -104,6 +104,7 @@ impl SshTransport for ConfinedOpenSshTransport {
         auth: &AuthMethod,
         _compat: bool,
     ) -> Result<SshHostInfo, SshError> {
+        self.reject_control_master_if_os_confined()?;
         let cred_guard = self.materialize_auth(endpoint, auth).await?;
         let askpass_cfg = cred_guard
             .as_ref()
@@ -123,12 +124,7 @@ impl SshTransport for ConfinedOpenSshTransport {
                     newly_inserted,
                     armed: true,
                 };
-                Some((
-                    entry.socket_path,
-                    entry.persist_ttl.as_secs(),
-                    manager.socket_dir(),
-                    guard,
-                ))
+                Some((entry.socket_path, entry.persist_ttl.as_secs(), guard))
             } else {
                 None
             }
@@ -137,7 +133,7 @@ impl SshTransport for ConfinedOpenSshTransport {
         };
 
         let control_master_mode = match &cm_reservation {
-            Some((socket_path, persist_secs, _, _)) => ControlMasterArgMode::Auto {
+            Some((socket_path, persist_secs, _)) => ControlMasterArgMode::Auto {
                 socket_path: socket_path.as_path(),
                 persist_secs: *persist_secs,
             },
@@ -158,7 +154,6 @@ impl SshTransport for ConfinedOpenSshTransport {
         let extra = self.build_extra_access(
             cred_guard.as_ref(),
             askpass_cfg.as_ref().map(|cfg| cfg.program.as_path()),
-            cm_reservation.as_ref().map(|(_, _, dir, _)| *dir),
             !proxy_jump.is_empty(),
         );
         let mut cancel = CancelSignal::never();
@@ -177,19 +172,14 @@ impl SshTransport for ConfinedOpenSshTransport {
         let outcome = match outcome_res {
             Ok(outcome) if outcome.exit_code == Some(0) => outcome,
             Ok(outcome) => {
-                if let Some((socket_path, _, socket_dir, guard)) = &cm_reservation {
+                if let Some((socket_path, _, guard)) = &cm_reservation {
                     if guard.newly_inserted && socket_path.exists() {
                         #[expect(
                             clippy::let_underscore_must_use,
                             reason = "best-effort cleanup of newly spawned master after failed probe"
                         )]
                         let _ = self
-                            .exit_control_master(
-                                endpoint,
-                                socket_path,
-                                socket_dir,
-                                Duration::from_secs(2),
-                            )
+                            .exit_control_master(endpoint, socket_path, Duration::from_secs(2))
                             .await;
                     }
                 }
@@ -200,19 +190,14 @@ impl SshTransport for ConfinedOpenSshTransport {
                 )));
             }
             Err(error) => {
-                if let Some((socket_path, _, socket_dir, guard)) = &cm_reservation {
+                if let Some((socket_path, _, guard)) = &cm_reservation {
                     if guard.newly_inserted && socket_path.exists() {
                         #[expect(
                             clippy::let_underscore_must_use,
                             reason = "best-effort cleanup of newly spawned master after spawn/capture error"
                         )]
                         let _ = self
-                            .exit_control_master(
-                                endpoint,
-                                socket_path,
-                                socket_dir,
-                                Duration::from_secs(2),
-                            )
+                            .exit_control_master(endpoint, socket_path, Duration::from_secs(2))
                             .await;
                     }
                 }
@@ -220,7 +205,7 @@ impl SshTransport for ConfinedOpenSshTransport {
             }
         };
 
-        if let Some((_, _, _, guard)) = &mut cm_reservation {
+        if let Some((_, _, guard)) = &mut cm_reservation {
             guard.defuse();
         }
 
@@ -356,6 +341,7 @@ impl SshTransport for ConfinedOpenSshTransport {
         max_output_bytes: usize,
         cancel: &mut CancelSignal,
     ) -> Result<SshExecOutcome, SshError> {
+        self.reject_control_master_if_os_confined()?;
         let cred_guard = self.materialize_auth(endpoint, auth).await?;
         let askpass_cfg = cred_guard
             .as_ref()
@@ -370,13 +356,9 @@ impl SshTransport for ConfinedOpenSshTransport {
 
         let mux_socket = if let Some(manager) = &self.control_master {
             if manager.is_enabled() {
-                manager.master_for(endpoint, auth).map(|entry| {
-                    (
-                        entry.socket_path,
-                        entry.persist_ttl.as_secs(),
-                        manager.socket_dir(),
-                    )
-                })
+                manager
+                    .master_for(endpoint, auth)
+                    .map(|entry| (entry.socket_path, entry.persist_ttl.as_secs()))
             } else {
                 None
             }
@@ -385,7 +367,7 @@ impl SshTransport for ConfinedOpenSshTransport {
         };
 
         let control_master_mode = match &mux_socket {
-            Some((socket_path, persist_secs, _)) => ControlMasterArgMode::Auto {
+            Some((socket_path, persist_secs)) => ControlMasterArgMode::Auto {
                 socket_path: socket_path.as_path(),
                 persist_secs: *persist_secs,
             },
@@ -407,7 +389,6 @@ impl SshTransport for ConfinedOpenSshTransport {
         let extra = self.build_extra_access(
             cred_guard.as_ref(),
             askpass_cfg.as_ref().map(|cfg| cfg.program.as_path()),
-            mux_socket.as_ref().map(|(_, _, dir)| *dir),
             !effective_proxy_jump.is_empty(),
         );
         let outcome = self
@@ -460,7 +441,6 @@ impl SshTransport for ConfinedOpenSshTransport {
                     .exit_control_master(
                         &entry.endpoint,
                         &entry.socket_path,
-                        manager.socket_dir(),
                         Duration::from_secs(5),
                     )
                     .await
@@ -508,7 +488,6 @@ impl SshTransport for ConfinedOpenSshTransport {
                     .exit_control_master(
                         &entry.endpoint,
                         &entry.socket_path,
-                        manager.socket_dir(),
                         Duration::from_secs(5),
                     )
                     .await

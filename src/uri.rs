@@ -9,10 +9,10 @@ use crate::{
     endpoint::{DEFAULT_SSH_PORT, SshEndpoint},
     error::SshError,
     security::{
-        parse_port_str, parse_ssh_destination, validate_no_control_chars, validate_session_name,
-        validate_ssh_host, validate_ssh_user,
+        parse_ssh_destination, validate_no_control_chars, validate_session_name, validate_ssh_host,
     },
     ssh_config::SshConfigFile,
+    tramp::TrampPath,
 };
 
 /// Parsed syntax of an `ssh://` URI or single-hop `/ssh:` TRAMP path.
@@ -93,11 +93,13 @@ const fn hex_val(byte: u8) -> Option<u8> {
 pub fn parse_ssh_uri(input: &str) -> Result<ParsedSshUri, SshError> {
     validate_no_control_chars(input, "SSH URI")?;
 
-    if let Some(after_prefix) = input
-        .strip_prefix("/ssh:")
-        .or_else(|| input.strip_prefix("/SSH:"))
-    {
-        return parse_tramp_ssh(after_prefix); // after `/ssh:`
+    if let Some(method) = TrampPath::detect_tramp_method(input) {
+        if method != "ssh" {
+            return Err(SshError::InvalidArgument(format!(
+                "unsupported TRAMP method `{method}`; only single-hop `/ssh:[user@]host[#port]:/path` is supported"
+            )));
+        }
+        return TrampPath::parse_tramp(input).map(TrampPath::into_parsed_uri);
     }
 
     let rest = input
@@ -204,98 +206,6 @@ pub fn parse_ssh_uri(input: &str) -> Result<ParsedSshUri, SshError> {
         username,
         port,
         remote_path,
-        home_relative,
-    })
-}
-
-fn parse_tramp_ssh(after_prefix: &str) -> Result<ParsedSshUri, SshError> {
-    let mut in_brackets = false;
-    let mut split_parts = None;
-    for (idx, ch) in after_prefix.char_indices() {
-        match ch {
-            '[' => {
-                if in_brackets {
-                    return Err(SshError::InvalidArgument(
-                        "nested `[` in TRAMP SSH authority".to_owned(),
-                    ));
-                }
-                in_brackets = true;
-            }
-            ']' => {
-                if !in_brackets {
-                    return Err(SshError::InvalidArgument(
-                        "unmatched `]` in TRAMP SSH authority".to_owned(),
-                    ));
-                }
-                in_brackets = false;
-            }
-            ':' if !in_brackets => {
-                split_parts = after_prefix.get(..idx).zip(after_prefix.get(idx + 1..));
-                break;
-            }
-            _ => {}
-        }
-    }
-    let (authority, remote_raw) = split_parts.ok_or_else(|| {
-        SshError::InvalidArgument(
-            "malformed TRAMP SSH path; expected `/ssh:[user@]host[#port]:/path`".to_owned(),
-        )
-    })?;
-    if in_brackets {
-        return Err(SshError::InvalidArgument(
-            "unclosed `[` in TRAMP SSH authority".to_owned(),
-        ));
-    }
-
-    if authority.contains('|') {
-        return Err(SshError::InvalidArgument(
-            "TRAMP multi-hop (`|`) paths are unsupported".to_owned(),
-        ));
-    }
-
-    let (username, host_and_port) = match authority.split_once('@') {
-        Some((user, rest)) => {
-            if user.contains(':') || rest.contains('@') {
-                return Err(SshError::RawSecretRejected(
-                    "passwords or multiple `@` markers are forbidden in TRAMP SSH paths".to_owned(),
-                ));
-            }
-            (Some(validate_ssh_user(user)?), rest)
-        }
-        None => (None, authority),
-    };
-
-    let (host_str, port) = match host_and_port.split_once('#') {
-        Some((host_part, port_part)) => (host_part, Some(parse_port_str(port_part, "TRAMP")?)),
-        None => (host_and_port, None),
-    };
-    let host = validate_ssh_host(host_str)?;
-    let home_relative = !remote_raw.starts_with('/');
-    if remote_raw.starts_with('~') && remote_raw != "~" && !remote_raw.starts_with("~/") {
-        return Err(SshError::InvalidArgument(
-            "TRAMP named-user `~user` home paths are unsupported".to_owned(),
-        ));
-    }
-
-    let canonical_auth = format!(
-        "{}{}{}",
-        username
-            .as_deref()
-            .map_or_default(|user| format!("{user}@")),
-        host,
-        port.map_or_default(|number| format!(":{number}"))
-    );
-
-    Ok(ParsedSshUri {
-        raw_authority: canonical_auth,
-        host_or_session: host,
-        username,
-        port,
-        remote_path: if remote_raw.is_empty() {
-            "~".to_owned()
-        } else {
-            remote_raw.to_owned()
-        },
         home_relative,
     })
 }

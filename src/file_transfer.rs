@@ -284,6 +284,11 @@ impl SshFileTransfer {
                 outcome.stderr.trim()
             )));
         }
+        if outcome.truncated {
+            return Err(SshError::Transport(
+                "remote HOME lookup output was truncated by transport capture limit".to_owned(),
+            ));
+        }
         let first = outcome.stdout.find('\0').ok_or_else(|| {
             SshError::Transport("remote host did not return NUL-framed HOME".to_owned())
         })?;
@@ -384,6 +389,11 @@ impl SshFileTransfer {
                 outcome.stderr.trim()
             )));
         }
+        if outcome.truncated {
+            return Err(SshError::Transport(format!(
+                "remote stat output for `{abs_path}` was truncated by transport capture limit"
+            )));
+        }
         parse_stat_output(&abs_path, &outcome.stdout)
     }
 
@@ -476,6 +486,11 @@ impl SshFileTransfer {
             )));
         }
         map_remote_path_exit_status(&abs_path, &outcome)?;
+        if outcome.truncated {
+            return Err(SshError::Transport(format!(
+                "remote read output for `{abs_path}` was truncated by transport capture limit"
+            )));
+        }
 
         let compact_b64: String = outcome
             .stdout
@@ -617,7 +632,8 @@ impl SshFileTransfer {
         }
         if outcome.exit_code == Some(EXIT_CAS_MISMATCH) {
             let actual_trimmed = outcome.stdout.trim();
-            let actual = (!actual_trimmed.is_empty()).then(|| actual_trimmed.to_owned());
+            let actual = (!outcome.truncated && !actual_trimmed.is_empty())
+                .then(|| actual_trimmed.to_owned());
             return Err(SshError::CasHashMismatch {
                 path: abs_path,
                 expected: expected_sha256.as_hex().to_owned(),
@@ -933,7 +949,7 @@ fn base64_output_budget(raw_bytes: usize) -> usize {
     // 4/3 base64 expansion + periodic newlines (1 per 64 chars) + slack.
     let groups = raw_bytes.div_ceil(3);
     let b64_chars = groups.saturating_mul(4);
-    let newlines = b64_chars / 64;
+    let newlines = b64_chars.div_ceil(64);
     b64_chars.saturating_add(newlines).saturating_add(1024)
 }
 

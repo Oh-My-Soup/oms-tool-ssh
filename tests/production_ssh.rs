@@ -7,6 +7,7 @@
 
 use std::{collections::BTreeMap, fs, path::PathBuf, sync::Arc, time::Duration};
 
+use async_trait::async_trait;
 use oms_contracts::{
     BranchId, CapabilitySpec, ContentDigest, LogicalCallId, NetworkProtocol, RedirectPolicy,
     SecretHandleId, SessionId, ToolInvocation, TurnId,
@@ -22,9 +23,9 @@ use oms_tool_ssh::{
     OpenSshCommandBuilder, OpenSshCommandOptions, OpenSshExecutionMode, PersistentRemoteShell,
     PersistentShellLimits, PersistentShellManager, PortForwardPolicy, PosixRemoteShell,
     PresentedHostKey, RemoteFileKind, SSH_TOOL_ID, SshConfigFile, SshCredentialBroker, SshEndpoint,
-    SshError, SshFileTransfer, SshFileTransferConfig, SshForwardType, SshHostInfo, SshTool,
-    SshToolConfig, SshTransport, TrampPath, TrampPathSyntax, build_framed_shell_packet,
-    parse_port_forward_str,
+    SshError, SshExecOutcome, SshFileTransfer, SshFileTransferConfig, SshForwardType, SshHostInfo,
+    SshPortForward, SshTool, SshToolConfig, SshTransport, TrampPath, TrampPathSyntax,
+    build_framed_shell_packet, parse_port_forward_str, parse_ssh_uri, resolve_ssh_uri,
 };
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
@@ -1334,7 +1335,7 @@ async fn tramp_and_ssh_uri_cas_file_transfer_roundtrips_and_enforces_hash_checks
 
 #[cfg(unix)]
 mod unix_production_end_to_end {
-    use std::{os::unix::fs::MetadataExt as _, path::Path, process::Command};
+    use std::{os::unix::fs::MetadataExt as _, path::Path, process::Command, time::Instant};
 
     use super::*;
 
@@ -2378,4 +2379,860 @@ Host private-app
             );
         }
     }
+
+    #[test]
+    fn control_master_lifecycle_enforces_private_dir_ttl_expiry_and_deterministic_cleanup() {
+        let manager = ControlMasterManager::ephemeral(30).expect("ephemeral manager");
+        assert!(manager.is_enabled());
+        assert_eq!(
+            fs::symlink_metadata(manager.socket_dir()).unwrap().mode() & 0o777,
+            0o700
+        );
+
+        let ep = SshEndpoint {
+            host: "prod.example.com".to_owned(),
+            username: Some("deploy".to_owned()),
+            port: 22,
+            explicit_port: false,
+        };
+        let key_handle = SecretHandleId::new("sec_handle_1").unwrap();
+        let key_handle_two = SecretHandleId::new("sec_handle_2").unwrap();
+
+        let sock_one = manager
+            .socket_path_for(&ep, &AuthMethod::KeyHandle(key_handle.clone()))
+            .expect("sock one");
+        let sock_two = manager
+            .socket_path_for(&ep, &AuthMethod::KeyHandle(key_handle_two))
+            .expect("sock two");
+        assert_ne!(
+            sock_one, sock_two,
+            "distinct secret handles must never share a ControlMaster socket"
+        );
+        assert!(
+            !sock_one.to_string_lossy().contains("sec_handle_1"),
+            "socket path must never expose opaque handle string"
+        );
+
+        let now = Instant::now();
+        let auth_one = AuthMethod::KeyHandle(key_handle);
+        let auth_two = AuthMethod::KeyHandle(SecretHandleId::new("sec_handle_2").unwrap());
+        let entry = manager
+            .register_master_at(&ep, &auth_one, now)
+            .expect("register master");
+        fs::write(&entry.socket_path, b"placeholder").expect("create dummy socket file");
+        assert!(entry.socket_path.exists());
+        assert_eq!(manager.list_active_masters().len(), 1);
+
+        let other_user_ep = SshEndpoint {
+            username: Some("auditor".to_owned()),
+            ..ep.clone()
+        };
+        assert!(manager.master_for_at(&ep, &auth_two, now).is_none());
+        assert!(
+            manager
+                .master_for_at(&other_user_ep, &auth_one, now)
+                .is_none()
+        );
+        let sibling_entry = manager
+            .register_master_at(&ep, &auth_two, now)
+            .expect("sibling auth registers independently");
+        assert_ne!(sibling_entry.socket_path, entry.socket_path);
+        assert!(
+            entry.socket_path.exists(),
+            "registering sibling credential must never unlink original master socket"
+        );
+        let other_user_entry = manager
+            .register_master_at(&other_user_ep, &auth_one, now)
+            .expect("sibling user registers independently");
+        assert_ne!(other_user_entry.socket_path, entry.socket_path);
+        assert_eq!(manager.list_active_masters().len(), 3);
+
+        let fwd =
+            parse_port_forward_str("L:18080:127.0.0.1:80", SshForwardType::Local).expect("forward");
+        manager.record_forward(&ep, &auth_one, &fwd);
+        let refreshed = manager
+            .register_master_at(&ep, &auth_one, now + Duration::from_secs(5))
+            .expect("re-register preserves forwards");
+        assert_eq!(refreshed.active_forwards, vec![fwd]);
+        assert!(manager.remove_master(&ep, &auth_two).is_some());
+        assert!(manager.remove_master(&other_user_ep, &auth_one).is_some());
+
+        let before_expiry = now + Duration::from_secs(15);
+        assert!(
+            manager
+                .master_for_at(&ep, &auth_one, before_expiry)
+                .is_some()
+        );
+
+        let after_expiry = before_expiry + Duration::from_secs(31);
+        let expired = manager.cleanup_expired_at(after_expiry);
+        assert_eq!(expired.len(), 1);
+        assert!(!entry.socket_path.exists());
+        assert_eq!(manager.list_active_masters(), Vec::new());
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real_dir = tmp.path().join("real");
+        fs::create_dir(&real_dir).unwrap();
+        let link_dir = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        let err = ControlMasterManager::new(ControlMasterConfig::new(&link_dir))
+            .expect_err("symlink control socket directory must fail closed");
+        assert!(matches!(err, SshError::CapabilityDenied(_)), "{err:?}");
+    }
+
+    #[test]
+    fn control_master_rejects_foreign_owned_socket_directory() {
+        // When running as a non-root user, `/tmp` is owned by uid 0 and must be rejected.
+        let root_meta = fs::symlink_metadata("/tmp").expect("stat /tmp");
+        let own_tmp = tempfile::tempdir().expect("tempdir");
+        let own_uid = fs::symlink_metadata(own_tmp.path())
+            .expect("stat own dir")
+            .uid();
+        if root_meta.uid() != own_uid {
+            let err = ControlMasterManager::new(ControlMasterConfig::new("/tmp"))
+                .expect_err("foreign-owned socket directory must be rejected");
+            assert!(matches!(err, SshError::CapabilityDenied(_)), "{err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn file_transfer_fails_closed_when_stderr_exhausts_shared_capture_budget() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let kh_file = tmp.path().join("known_hosts");
+        let key = PresentedHostKey::ed25519_from_raw_32([0xB8; 32]);
+        let mut known_hosts = KnownHostsStore::new();
+        known_hosts.pin_host_key("trunc.example.com", 22, &key);
+        fs::write(&kh_file, key.to_known_hosts_line("trunc.example.com", 22)).unwrap();
+
+        // Emit >20 KiB on stderr (exceeding the capture budget slack for read, stat, and HOME)
+        // before running the remote command so shared stdout/stderr capture truncates the output
+        // while keeping exit status 0.
+        let fake_ssh = tmp.path().join("fake_noisy_ssh");
+        write_posix_script(
+            &fake_ssh,
+            r#"chunk="eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+block="$chunk$chunk$chunk$chunk$chunk$chunk$chunk$chunk"
+i=0
+while [ "$i" -lt 45 ]; do
+  printf '%s\n' "$block" >&2
+  i=$((i + 1))
+done
+cmd=""
+for arg in "$@"; do
+  cmd="$arg"
+done
+exec /bin/sh -c "$cmd""#,
+        );
+
+        let transport = Arc::new(ConfinedOpenSshTransport::new(
+            OpenSshCommandBuilder::new(&fake_ssh, &kh_file),
+            tmp.path(),
+            OpenSshExecutionMode::CleanEnvProcess,
+        ));
+        transport.register_scanned_host_key("trunc.example.com", 22, key);
+
+        let target_file = tmp.path().join("payload.txt");
+        // 36 raw bytes encode to 48 base64 characters (exact multiple of 4).
+        fs::write(&target_file, b"0123456789abcdef0123456789abcdef1234").unwrap();
+
+        let transfer = SshFileTransfer::new(transport, Arc::new(known_hosts));
+        let endpoint = SshEndpoint {
+            host: "trunc.example.com".to_owned(),
+            username: None,
+            port: 22,
+            explicit_port: false,
+        };
+        let mut open_sessions = BTreeMap::new();
+        open_sessions.insert("trunc".to_owned(), endpoint.clone());
+        let caps = vec![tcp_cap("trunc.example.com", 22)];
+        let uri = format!("ssh://trunc{}", target_file.display());
+
+        let read_err = transfer
+            .read_cas(
+                &uri,
+                &open_sessions,
+                &AuthMethod::Agent,
+                Some(64),
+                &caps,
+                &mut CancelSignal::never(),
+            )
+            .await
+            .expect_err("read_cas must fail closed when shared capture budget truncates output");
+        assert!(matches!(read_err, SshError::Transport(_)), "{read_err:?}");
+
+        let edit_err = transfer
+            .read_for_edit(
+                &uri,
+                &open_sessions,
+                &AuthMethod::Agent,
+                Some(64),
+                &caps,
+                &mut CancelSignal::never(),
+            )
+            .await
+            .expect_err("read_for_edit must fail closed on capture truncation");
+        assert!(matches!(edit_err, SshError::Transport(_)), "{edit_err:?}");
+
+        let stat_err = transfer
+            .stat(
+                &uri,
+                &open_sessions,
+                &AuthMethod::Agent,
+                &caps,
+                &mut CancelSignal::never(),
+            )
+            .await
+            .expect_err("stat must fail closed on capture truncation");
+        assert!(matches!(stat_err, SshError::Transport(_)), "{stat_err:?}");
+
+        let home_err = transfer
+            .resolve_remote_home(
+                &endpoint,
+                &AuthMethod::Agent,
+                &caps,
+                &mut CancelSignal::never(),
+            )
+            .await
+            .expect_err("resolve_remote_home must fail closed on capture truncation");
+        assert!(matches!(home_err, SshError::Transport(_)), "{home_err:?}");
+    }
+
+    #[tokio::test]
+    async fn os_confined_transport_rejects_control_master_and_executes_askpass_under_confinement() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let kh_file = tmp.path().join("known_hosts");
+        let log_file = tmp.path().join("confined_cm.log");
+        let key = PresentedHostKey::ed25519_from_raw_32([0xB9; 32]);
+        fs::write(&kh_file, key.to_known_hosts_line("conf.example.com", 22)).unwrap();
+
+        let fake_cm_ssh = tmp.path().join("fake_cm_ssh");
+        write_posix_script(
+            &fake_cm_ssh,
+            &format!(
+                "printf 'RAN\\n' >> '{}'\nprintf 'Linux\\n'",
+                log_file.display()
+            ),
+        );
+
+        let cm_manager = Arc::new(ControlMasterManager::ephemeral(120).expect("ephemeral cm"));
+        let confined_with_cm = ConfinedOpenSshTransport::new(
+            OpenSshCommandBuilder::new(&fake_cm_ssh, &kh_file),
+            tmp.path(),
+            OpenSshExecutionMode::OsConfined,
+        )
+        .with_control_master(Arc::clone(&cm_manager));
+
+        let endpoint = SshEndpoint {
+            host: "conf.example.com".to_owned(),
+            username: Some("deploy".to_owned()),
+            port: 22,
+            explicit_port: false,
+        };
+        let fwd = parse_port_forward_str("L:18105:127.0.0.1:80", SshForwardType::Local).unwrap();
+
+        for result in [
+            confined_with_cm
+                .open_connection(&endpoint, &AuthMethod::Agent, true)
+                .await
+                .map(|_| ()),
+            confined_with_cm
+                .exec_command(
+                    &endpoint,
+                    &AuthMethod::Agent,
+                    "id",
+                    Duration::from_secs(5),
+                    4096,
+                    &mut CancelSignal::never(),
+                )
+                .await
+                .map(|_| ()),
+            confined_with_cm.start_forward(&endpoint, &fwd).await,
+        ] {
+            let err = result.expect_err("OsConfined with enabled ControlMaster must fail closed");
+            assert!(matches!(err, SshError::CapabilityDenied(_)), "{err:?}");
+        }
+        assert!(
+            !log_file.exists(),
+            "OsConfined with enabled ControlMaster must fail closed before spawning ssh"
+        );
+        assert!(
+            cm_manager.list_active_masters().is_empty(),
+            "failed OsConfined ControlMaster calls must not reserve masters"
+        );
+
+        // When kernel OS confinement is available on this host, verify PasswordHandle invokes the
+        // ephemeral `#!/bin/sh` askpass.sh script end-to-end under real OsConfined confinement.
+        if oms_confinement::probe_confinement_support().is_ok() {
+            let broker = Arc::new(InMemorySshCredentialBroker::new());
+            let pw_handle = SecretHandleId::new("sec_confined_pw").unwrap();
+            let expected_pw = "confined!pw$ 'quoted' \\slash";
+            broker
+                .register_password(pw_handle.clone(), expected_pw.to_owned())
+                .unwrap();
+
+            // Pure POSIX builtins + invoking `$SSH_ASKPASS` so no ungranted binaries are needed.
+            let fake_askpass_ssh = tmp.path().join("fake_confined_askpass_ssh");
+            write_posix_script(
+                &fake_askpass_ssh,
+                r#"printf 'PW='
+"$SSH_ASKPASS""#,
+            );
+
+            let confined_transport = ConfinedOpenSshTransport::new(
+                OpenSshCommandBuilder::new(&fake_askpass_ssh, &kh_file),
+                tmp.path(),
+                OpenSshExecutionMode::OsConfined,
+            )
+            .with_credential_broker(broker);
+
+            let outcome = confined_transport
+                .exec_command(
+                    &endpoint,
+                    &AuthMethod::PasswordHandle(pw_handle),
+                    "id",
+                    Duration::from_secs(5),
+                    4096,
+                    &mut CancelSignal::never(),
+                )
+                .await
+                .expect("OsConfined PasswordHandle must execute askpass.sh via /bin/sh");
+            assert_eq!(outcome.exit_code, Some(0), "stderr: {}", outcome.stderr);
+            assert_eq!(outcome.stdout, format!("PW={expected_pw}\n"));
+        }
+    }
+}
+
+// ============================================================================
+// Truncated CAS transfer, persistent shell ABA safety, and TRAMP/URI parity
+// ============================================================================
+
+struct TruncatingTransport {
+    host_key: PresentedHostKey,
+    response: SshExecOutcome,
+}
+
+#[async_trait]
+impl SshTransport for TruncatingTransport {
+    async fn fetch_host_key(&self, _endpoint: &SshEndpoint) -> Result<PresentedHostKey, SshError> {
+        Ok(self.host_key.clone())
+    }
+
+    async fn open_connection(
+        &self,
+        _endpoint: &SshEndpoint,
+        _auth: &AuthMethod,
+        _compat: bool,
+    ) -> Result<SshHostInfo, SshError> {
+        Ok(SshHostInfo::linux_bash())
+    }
+
+    async fn start_forward(
+        &self,
+        _endpoint: &SshEndpoint,
+        _forward: &SshPortForward,
+    ) -> Result<(), SshError> {
+        Ok(())
+    }
+
+    async fn stop_forward(
+        &self,
+        _endpoint: &SshEndpoint,
+        _forward: &SshPortForward,
+    ) -> Result<(), SshError> {
+        Ok(())
+    }
+
+    async fn exec_command(
+        &self,
+        _endpoint: &SshEndpoint,
+        _auth: &AuthMethod,
+        _command: &str,
+        _timeout: Duration,
+        _max_output_bytes: usize,
+        _cancel: &mut CancelSignal,
+    ) -> Result<SshExecOutcome, SshError> {
+        Ok(self.response.clone())
+    }
+
+    async fn exec_command_with_stdin(
+        &self,
+        _endpoint: &SshEndpoint,
+        _auth: &AuthMethod,
+        _command: &str,
+        _stdin: &[u8],
+        _timeout: Duration,
+        _max_output_bytes: usize,
+        _cancel: &mut CancelSignal,
+    ) -> Result<SshExecOutcome, SshError> {
+        Ok(self.response.clone())
+    }
+
+    async fn close_connection(&self, _endpoint: &SshEndpoint) -> Result<(), SshError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn file_transfer_fails_closed_when_transport_output_is_truncated() {
+    let host_key = PresentedHostKey::ed25519_from_raw_32([0xC1; 32]);
+    let mut kh = KnownHostsStore::new();
+    kh.pin_host_key("cas.example.com", 22, &host_key);
+    let kh = Arc::new(kh);
+
+    let endpoint = SshEndpoint {
+        host: "cas.example.com".to_owned(),
+        username: None,
+        port: 22,
+        explicit_port: false,
+    };
+    let mut open_sessions = BTreeMap::new();
+    open_sessions.insert("cas".to_owned(), endpoint.clone());
+    let caps = vec![tcp_cap("cas.example.com", 22)];
+
+    // Truncated base64 prefix whose length is divisible by 4 ("YWJj" == "abc"):
+    // read_cas and read_for_edit must fail closed instead of returning incomplete bytes & digest.
+    let read_transport = Arc::new(TruncatingTransport {
+        host_key: host_key.clone(),
+        response: SshExecOutcome {
+            exit_code: Some(0),
+            stdout: "YWJj".to_owned(),
+            stderr: "noisy stderr".to_owned(),
+            timed_out: false,
+            truncated: true,
+        },
+    });
+    let read_transfer = SshFileTransfer::new(read_transport, Arc::clone(&kh));
+    let cas_err = read_transfer
+        .read_cas(
+            "ssh://cas/etc/config.toml",
+            &open_sessions,
+            &AuthMethod::Agent,
+            Some(1024),
+            &caps,
+            &mut CancelSignal::never(),
+        )
+        .await
+        .expect_err("truncated read_cas payload must fail closed");
+    assert!(matches!(cas_err, SshError::Transport(_)), "{cas_err:?}");
+
+    let edit_err = read_transfer
+        .read_for_edit(
+            "ssh://cas/etc/config.toml",
+            &open_sessions,
+            &AuthMethod::Agent,
+            Some(1024),
+            &caps,
+            &mut CancelSignal::never(),
+        )
+        .await
+        .expect_err("truncated read_for_edit payload must fail closed");
+    assert!(matches!(edit_err, SshError::Transport(_)), "{edit_err:?}");
+
+    // Truncated stat output must fail closed rather than returning partial size or missing digest.
+    let stat_transport = Arc::new(TruncatingTransport {
+        host_key: host_key.clone(),
+        response: SshExecOutcome {
+            exit_code: Some(0),
+            stdout: "file\n42\n".to_owned(),
+            stderr: String::new(),
+            timed_out: false,
+            truncated: true,
+        },
+    });
+    let stat_transfer = SshFileTransfer::new(stat_transport, Arc::clone(&kh));
+    let stat_err = stat_transfer
+        .stat(
+            "ssh://cas/etc/config.toml",
+            &open_sessions,
+            &AuthMethod::Agent,
+            &caps,
+            &mut CancelSignal::never(),
+        )
+        .await
+        .expect_err("truncated stat output must fail closed");
+    assert!(matches!(stat_err, SshError::Transport(_)), "{stat_err:?}");
+
+    // Truncated HOME resolution output must fail closed even when NUL delimiters are present.
+    let home_transport = Arc::new(TruncatingTransport {
+        host_key: host_key.clone(),
+        response: SshExecOutcome {
+            exit_code: Some(0),
+            stdout: "\0/home/deploy\0".to_owned(),
+            stderr: String::new(),
+            timed_out: false,
+            truncated: true,
+        },
+    });
+    let home_transfer = SshFileTransfer::new(home_transport, Arc::clone(&kh));
+    let home_err = home_transfer
+        .resolve_remote_home(
+            &endpoint,
+            &AuthMethod::Agent,
+            &caps,
+            &mut CancelSignal::never(),
+        )
+        .await
+        .expect_err("truncated HOME output must fail closed");
+    assert!(matches!(home_err, SshError::Transport(_)), "{home_err:?}");
+
+    // Truncated CAS mismatch output must not report a partial actual digest.
+    let mismatch_transport = Arc::new(TruncatingTransport {
+        host_key,
+        response: SshExecOutcome {
+            exit_code: Some(65),
+            stdout: "deadbeef".to_owned(),
+            stderr: String::new(),
+            timed_out: false,
+            truncated: true,
+        },
+    });
+    let mismatch_transfer = SshFileTransfer::new(mismatch_transport, kh);
+    let expected = ContentDigest::sha256_of(b"old");
+    let mismatch_err = mismatch_transfer
+        .cas_edit(
+            "ssh://cas/etc/config.toml",
+            &open_sessions,
+            &AuthMethod::Agent,
+            &expected,
+            b"new",
+            &caps,
+            &mut CancelSignal::never(),
+        )
+        .await
+        .expect_err("CAS mismatch must fail closed");
+    assert!(
+        matches!(mismatch_err, SshError::CasHashMismatch { actual: None, .. }),
+        "truncated CAS mismatch must omit partial actual digest, got {mismatch_err:?}"
+    );
+}
+
+#[tokio::test]
+async fn closing_in_flight_persistent_shell_preserves_replacement_shell_registered_on_same_slot() {
+    let endpoint = SshEndpoint {
+        host: "aba.example.com".to_owned(),
+        username: Some("ops".to_owned()),
+        port: 22,
+        explicit_port: false,
+    };
+
+    for teardown_kind in ["owner", "host", "all"] {
+        let manager = Arc::new(PersistentShellManager::new(PersistentShellLimits::default()));
+
+        // Shell A accepts a command and holds the response open until its peer writer is dropped.
+        let (client_writer_a, mut server_reader_a) = tokio::io::duplex(16 * 1024);
+        let (server_writer_a, client_reader_a) = tokio::io::duplex(16 * 1024);
+        let shell_a = PersistentRemoteShell::from_streams(
+            client_writer_a,
+            client_reader_a,
+            PosixRemoteShell::Sh,
+            PersistentShellLimits::default(),
+        );
+        manager
+            .register_shell("owner-a", &endpoint, shell_a)
+            .expect("register initial shell");
+
+        let (dispatched_tx, dispatched_rx) = tokio::sync::oneshot::channel::<()>();
+        let reader_a_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(&mut server_reader_a).lines();
+            lines
+                .next_line()
+                .await
+                .expect("read initial shell command packet");
+            dispatched_tx.send(()).expect("signal packet dispatched");
+        });
+
+        let mgr_exec = Arc::clone(&manager);
+        let ep_exec = endpoint.clone();
+        let exec_a_task = tokio::spawn(async move {
+            mgr_exec
+                .execute_registered(
+                    "owner-a",
+                    &ep_exec,
+                    PosixRemoteShell::Sh,
+                    "echo stale",
+                    Duration::from_secs(5),
+                    None,
+                    &mut CancelSignal::never(),
+                )
+                .await
+        });
+
+        // Wait deterministically until exec_a holds shell A's mutex and has dispatched its packet.
+        dispatched_rx
+            .await
+            .expect("initial shell packet dispatched");
+
+        // Teardown removes shell A's slot from the map immediately, then awaits shell A's mutex.
+        let mgr_close = Arc::clone(&manager);
+        let ep_close = endpoint.clone();
+        let close_task = tokio::spawn(async move {
+            match teardown_kind {
+                "owner" => mgr_close.close_owner("owner-a").await,
+                "host" => mgr_close.close_host(&ep_close).await,
+                _ => mgr_close.close_all().await,
+            }
+        });
+        while manager.active_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+
+        // Register healthy replacement shell B under the exact same slot key before shell A exits.
+        let (client_writer_b, mut server_reader_b) = tokio::io::duplex(16 * 1024);
+        let (mut server_writer_b, client_reader_b) = tokio::io::duplex(16 * 1024);
+        let server_b_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(&mut server_reader_b).lines();
+            if let Ok(Some(line)) = lines.next_line().await {
+                let token = line
+                    .split("OMS_")
+                    .nth(1)
+                    .and_then(|rest| rest.split(":begin").next())
+                    .expect("sentinel token")
+                    .to_owned();
+                let frame = format!(
+                    "\x1eOMS_{token}:begin\x1fhealthy-replacement\n\
+                     \x1eOMS_{token}:end:0\x1f\
+                     \x1eOMS_{token}:cwd\x1f/srv/fresh\n\
+                     \x1eOMS_{token}:env\x1f\
+                     \x1eOMS_{token}:done\x1f\n"
+                );
+                server_writer_b
+                    .write_all(frame.as_bytes())
+                    .await
+                    .expect("write replacement frame");
+                server_writer_b.flush().await.expect("flush");
+            }
+            // Wait until the client sends a second command, then close to trigger EOF eviction.
+            drop(lines.next_line().await);
+            drop(server_writer_b);
+        });
+
+        let shell_b = PersistentRemoteShell::from_streams(
+            client_writer_b,
+            client_reader_b,
+            PosixRemoteShell::Sh,
+            PersistentShellLimits::default(),
+        );
+        manager
+            .register_shell("owner-a", &endpoint, shell_b)
+            .expect("register replacement shell");
+        assert_eq!(manager.active_count(), 1);
+
+        // Close shell A's output stream so in-flight exec_a finishes with guard.is_closed() == true.
+        drop(server_writer_a);
+        let exec_a_err = exec_a_task
+            .await
+            .expect("join exec_a")
+            .expect_err("closed shell A must return ConnectionLost");
+        assert!(
+            matches!(exec_a_err, SshError::ConnectionLost(_)),
+            "{exec_a_err:?}"
+        );
+        close_task
+            .await
+            .expect("join close")
+            .expect("teardown succeeds");
+        reader_a_task.await.expect("join reader_a");
+
+        // Replacement shell B MUST still be registered and serve commands cleanly!
+        assert_eq!(
+            manager.active_count(),
+            1,
+            "closing shell A after `{teardown_kind}` teardown must not evict replacement shell B"
+        );
+        let outcome = manager
+            .execute_registered(
+                "owner-a",
+                &endpoint,
+                PosixRemoteShell::Sh,
+                "echo healthy",
+                Duration::from_secs(5),
+                None,
+                &mut CancelSignal::never(),
+            )
+            .await
+            .expect("replacement shell B must remain active and healthy");
+        assert_eq!(outcome.exit_code, Some(0));
+        assert_eq!(outcome.stdout, "healthy-replacement\n");
+        assert_eq!(outcome.state.cwd(), Some("/srv/fresh"));
+
+        // Without a replacement, closing shell B on EOF still evicts its dead slot.
+        let eof_err = manager
+            .execute_registered(
+                "owner-a",
+                &endpoint,
+                PosixRemoteShell::Sh,
+                "echo eof",
+                Duration::from_secs(5),
+                None,
+                &mut CancelSignal::never(),
+            )
+            .await
+            .expect_err("shell B EOF must return ConnectionLost");
+        assert!(
+            matches!(eof_err, SshError::ConnectionLost(_)),
+            "{eof_err:?}"
+        );
+        assert_eq!(
+            manager.active_count(),
+            0,
+            "unreplaced dead shell must still be removed from slot map"
+        );
+        server_b_task.await.expect("join server_b");
+    }
+}
+
+#[tokio::test]
+async fn parse_ssh_uri_and_tramp_path_enforce_identical_secret_and_ipv6_guarantees() {
+    // Embedded passwords in TRAMP paths are rejected with RawSecretRejected by both parsers,
+    // never echoed in error messages, and blocked via SshTool op="exec" uri.
+    let secret = "super_secret_tramp_pw_xyz";
+    for raw_secret_tramp in [
+        format!("/ssh:user:{secret}@prod:/tmp"),
+        format!("/SSH:user:{secret}@prod:/tmp"),
+        format!("/ssh:user:{secret}@prod:~/app"),
+        format!("/ssh:user:{secret}@[::1]#2222:/tmp"),
+    ] {
+        let uri_err = parse_ssh_uri(&raw_secret_tramp)
+            .expect_err("parse_ssh_uri must reject embedded password in TRAMP");
+        assert!(
+            matches!(uri_err, SshError::RawSecretRejected(_)),
+            "expected RawSecretRejected for `{raw_secret_tramp}`, got {uri_err:?}"
+        );
+        assert!(
+            !uri_err.to_string().contains(secret),
+            "parse_ssh_uri error must never echo secret"
+        );
+
+        let tramp_err = TrampPath::parse(&raw_secret_tramp)
+            .expect_err("TrampPath::parse must reject embedded password in TRAMP");
+        assert!(
+            matches!(tramp_err, SshError::RawSecretRejected(_)),
+            "expected RawSecretRejected for `{raw_secret_tramp}`, got {tramp_err:?}"
+        );
+        assert!(!tramp_err.to_string().contains(secret));
+    }
+
+    // Verify SshTool op="exec" rejects `/ssh:user:secret@prod:/tmp` even when a session named
+    // `user` is open, executing zero remote commands and never echoing the password.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let host_key = PresentedHostKey::ed25519_from_raw_32([0xC2; 32]);
+    let mut kh = KnownHostsStore::new();
+    kh.pin_host_key("user.example.com", 22, &host_key);
+    let mock = MockSshTransport::new();
+    mock.register_host("user.example.com", 22, host_key, SshHostInfo::linux_bash());
+    let tool = SshTool::new(
+        SshToolConfig::new(tmp.path())
+            .with_known_hosts(kh)
+            .with_transport(Arc::new(mock.clone())),
+    );
+    let caps = vec![tcp_cap("user.example.com", 22)];
+    tool.execute(
+        make_invocation(
+            1,
+            serde_json::json!({
+                "op": "connect",
+                "host": "user.example.com",
+                "name": "user"
+            }),
+            caps.clone(),
+        ),
+        make_ctx(1),
+    )
+    .await
+    .expect("connect open session named user");
+
+    let exec_err = tool
+        .execute(
+            make_invocation(
+                2,
+                serde_json::json!({
+                    "op": "exec",
+                    "uri": format!("/ssh:user:{secret}@prod:/tmp"),
+                    "command": "pwd"
+                }),
+                caps,
+            ),
+            make_ctx(2),
+        )
+        .await
+        .expect_err("exec with embedded TRAMP password must fail closed");
+    assert!(
+        matches!(exec_err, SdkError::CapabilityDenied(_)),
+        "expected CapabilityDenied from RawSecretRejected, got {exec_err:?}"
+    );
+    assert!(
+        !exec_err.to_string().contains(secret),
+        "exec error must never echo embedded TRAMP password"
+    );
+    assert!(
+        mock.executed_commands().is_empty(),
+        "no remote command may execute for rejected TRAMP password URI"
+    );
+
+    // Unbracketed IPv6 literals are rejected identically by both parse_ssh_uri and TrampPath.
+    for unbracketed in [
+        "/ssh:2001:db8::1:/etc/hosts",
+        "/ssh:::1:/etc/hosts",
+        "/ssh:user@2001:db8::1:/etc/hosts",
+        "/ssh:user@2001:db8::1#2222:/etc/hosts",
+        "/ssh:2001:db8::1:~/app",
+    ] {
+        assert!(
+            matches!(
+                parse_ssh_uri(unbracketed),
+                Err(SshError::InvalidArgument(_))
+            ),
+            "parse_ssh_uri must reject unbracketed IPv6 `{unbracketed}`"
+        );
+        assert!(
+            matches!(
+                TrampPath::parse(unbracketed),
+                Err(SshError::InvalidArgument(_))
+            ),
+            "TrampPath::parse must reject unbracketed IPv6 `{unbracketed}`"
+        );
+    }
+
+    // Bracketed IPv6 authorities preserve canonical `[...]` brackets across parse_ssh_uri,
+    // TrampPath, and open-session resolution.
+    for (tramp_input, ssh_uri_input, expected_auth, expected_port) in [
+        (
+            "/ssh:[::1]#2222:/tmp",
+            "ssh://[::1]:2222/tmp",
+            "[::1]:2222",
+            Some(2222),
+        ),
+        (
+            "/ssh:deploy@[::1]#2222:/tmp",
+            "ssh://deploy@[::1]:2222/tmp",
+            "deploy@[::1]:2222",
+            Some(2222),
+        ),
+        ("/ssh:[::1]:/tmp", "ssh://[::1]/tmp", "[::1]", None),
+    ] {
+        let parsed_tramp = parse_ssh_uri(tramp_input).expect("parse bracketed IPv6 TRAMP");
+        let parsed_uri = parse_ssh_uri(ssh_uri_input).expect("parse bracketed IPv6 ssh://");
+        let tramp_obj = TrampPath::parse(tramp_input).expect("TrampPath bracketed IPv6");
+        assert_eq!(parsed_tramp.raw_authority, expected_auth);
+        assert_eq!(parsed_tramp.raw_authority, parsed_uri.raw_authority);
+        assert_eq!(parsed_tramp.raw_authority, tramp_obj.raw_authority);
+        assert_eq!(parsed_tramp.host_or_session, "::1");
+        assert_eq!(parsed_tramp.port, expected_port);
+        assert_eq!(parsed_tramp.remote_path, "/tmp");
+    }
+
+    // Resolving `/ssh:[::1]#2222:/tmp` matches an open session keyed by `[::1]:2222`.
+    let mut open_ipv6 = BTreeMap::new();
+    let ipv6_ep = SshEndpoint {
+        host: "::1".to_owned(),
+        username: Some("ops".to_owned()),
+        port: 2222,
+        explicit_port: true,
+    };
+    open_ipv6.insert("[::1]:2222".to_owned(), ipv6_ep.clone());
+    let resolved = resolve_ssh_uri("/ssh:[::1]#2222:/tmp", &open_ipv6, None)
+        .expect("resolve bracketed IPv6 TRAMP against open session");
+    assert_eq!(resolved.session_name, "[::1]:2222");
+    assert_eq!(resolved.endpoint, ipv6_ep);
+    assert_eq!(resolved.remote_path, "/tmp");
 }
