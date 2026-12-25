@@ -4,6 +4,7 @@
 
 use std::{
     collections::{BTreeMap, hash_map::RandomState},
+    fmt,
     hash::{BuildHasher as _, Hasher as _},
     sync::atomic::{AtomicU64, Ordering},
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -110,7 +111,10 @@ enum ParserPhase {
 }
 
 /// Result produced by [`ShellFrameParser`] once the `:done` sentinel arrives.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Implements a redacted [`fmt::Debug`] so captured remote environment variable values are never
+/// emitted into logs or error diagnostics (`CS-54`, `R19`).
+#[derive(Clone, PartialEq, Eq)]
 pub struct ParsedShellFrame {
     pub exit_code: i32,
     pub stdout: String,
@@ -118,6 +122,24 @@ pub struct ParsedShellFrame {
     pub captured_cwd: Option<String>,
     pub captured_env: Option<BTreeMap<String, String>>,
     pub state_captured: bool,
+}
+
+impl fmt::Debug for ParsedShellFrame {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_env: Option<Vec<(&str, &str)>> = self
+            .captured_env
+            .as_ref()
+            .map(|env| env.keys().map(|key| (key.as_str(), "<redacted>")).collect());
+        formatter
+            .debug_struct("ParsedShellFrame")
+            .field("exit_code", &self.exit_code)
+            .field("stdout", &self.stdout)
+            .field("truncated", &self.truncated)
+            .field("captured_cwd", &self.captured_cwd)
+            .field("captured_env", &redacted_env)
+            .field("state_captured", &self.state_captured)
+            .finish()
+    }
 }
 
 /// Incremental, chunk-boundary-safe parser for sentinel-framed persistent remote shell output.

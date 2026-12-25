@@ -7,14 +7,46 @@ use oms_contracts::{ContentBlock, ToolInvocation, ToolOutput};
 use super::{
     CallTarget, SshTool,
     input::SshToolInput,
-    lifecycle::{ActiveSessionRecord, HostLockGuard, PendingCleanupGuard, host_key},
+    lifecycle::{
+        ActiveSessionRecord, HostLockGuard, PendingCleanupGuard, TransportRoute, host_key,
+    },
 };
 use crate::{
+    auth::AuthMethod,
     endpoint::{DEFAULT_SSH_PORT, SshEndpoint},
     error::SshError,
     security::{enforce_port_forward_policy, validate_session_name},
     session_info::{SshSessionInfo, describe_session},
 };
+
+fn validate_reconnect_compatibility(
+    session_name: &str,
+    existing: &ActiveSessionRecord,
+    endpoint: &SshEndpoint,
+    auth: &AuthMethod,
+    proxy_jump: &[SshEndpoint],
+) -> Result<(), SshError> {
+    if existing.endpoint.format_address() != endpoint.format_address() {
+        return Err(SshError::InvalidArgument(format!(
+            "session `{session_name}` is already open to `{}`; disconnect it first or pick another name",
+            existing.endpoint.format_address()
+        )));
+    }
+    if existing.auth != *auth {
+        return Err(SshError::InvalidArgument(format!(
+            "session `{session_name}` is already open to `{}` with different authentication (`{}`); disconnect it first or pick another name",
+            existing.endpoint.format_address(),
+            existing.auth.public_kind()
+        )));
+    }
+    if existing.proxy_jump != proxy_jump {
+        return Err(SshError::InvalidArgument(format!(
+            "session `{session_name}` is already open to `{}` with a different ProxyJump route; disconnect it first or pick another name",
+            existing.endpoint.format_address()
+        )));
+    }
+    Ok(())
+}
 
 impl SshTool {
     pub(super) async fn handle_connect(
@@ -24,17 +56,18 @@ impl SshTool {
     ) -> Result<ToolOutput, SshError> {
         let target = self.resolve_connect(input)?;
 
-        // Fail fast before acquiring the host lock if the session name is already bound elsewhere.
+        // Fail fast before acquiring the host lock if the session name is already bound to a
+        // different endpoint, authentication credential, or ProxyJump route.
         {
             let state = self.lock_state();
             if let Some(existing) = state.sessions.get(&target.session_name) {
-                if existing.endpoint.format_address() != target.endpoint.format_address() {
-                    return Err(SshError::InvalidArgument(format!(
-                        "session `{}` is already open to `{}`; disconnect it first or pick another name",
-                        target.session_name,
-                        existing.endpoint.format_address()
-                    )));
-                }
+                validate_reconnect_compatibility(
+                    &target.session_name,
+                    existing,
+                    &target.endpoint,
+                    &target.auth,
+                    &target.proxy_jump,
+                )?;
             }
         }
 
@@ -48,7 +81,7 @@ impl SshTool {
         for jump_hop in &target.proxy_jump {
             self.enforce_endpoint_capabilities(
                 jump_hop,
-                &crate::auth::AuthMethod::Agent,
+                &AuthMethod::Agent,
                 &invocation.granted_capabilities,
             )?;
         }
@@ -112,22 +145,21 @@ impl SshTool {
         {
             let state = self.lock_state();
             if let Some(existing) = state.sessions.get(&session_name) {
-                if existing.endpoint.format_address() != endpoint.format_address() {
-                    return Err(SshError::InvalidArgument(format!(
-                        "session `{session_name}` is already open to `{}`; disconnect it first or pick another name",
-                        existing.endpoint.format_address()
-                    )));
-                }
+                validate_reconnect_compatibility(
+                    &session_name,
+                    existing,
+                    &endpoint,
+                    &auth,
+                    &proxy_jump,
+                )?;
             }
         }
 
         // 3. Mandatory `known_hosts` SHA-256 fingerprint verification (MITM fail-closed!).
         let verified_fingerprint = self.verify_endpoint_host_key(&endpoint).await?;
 
-        // 4. Bind validated ProxyJump hops (when configured) and open connection & probe remote OS/shell.
-        if self.config.ssh_config.is_some() || !proxy_jump.is_empty() {
-            self.config.transport.set_proxy_jump(&endpoint, &proxy_jump);
-        }
+        // 4. Open connection with explicit per-session ProxyJump hops so sibling sessions targeting
+        //    the same host never clobber each other's jump route or share a ControlMaster socket.
         let key = host_key(&endpoint);
         let was_connected = {
             let mut state = self.lock_state();
@@ -135,12 +167,17 @@ impl SshTool {
             state.connected_hosts.insert(key.clone());
             already
         };
-        let mut cleanup = PendingCleanupGuard::new(&self.state, &endpoint, &auth, true);
+        let route = TransportRoute {
+            endpoint: &endpoint,
+            auth: &auth,
+            proxy_jump: &proxy_jump,
+        };
+        let mut cleanup = PendingCleanupGuard::new(&self.state, route, true);
 
         let host_info = match self
             .config
             .transport
-            .open_connection(&endpoint, &auth, compat)
+            .open_connection_with_proxy_jump(&endpoint, &auth, &proxy_jump, compat)
             .await
         {
             Ok(host_info) => host_info,
@@ -160,7 +197,7 @@ impl SshTool {
             state
                 .sessions
                 .get(&session_name)
-                .filter(|existing| existing.endpoint.format_address() == endpoint.format_address())
+                .filter(|existing| existing.matches_transport_route(route))
                 .map_or_default(|existing| existing.forwards.clone())
         };
 
@@ -169,8 +206,7 @@ impl SshTool {
         // rollback is cancellation-safe and retries closing on transient close errors.
         self.start_forwards_locked(
             host_guard,
-            &endpoint,
-            &auth,
+            route,
             &active_forwards,
             &initial_forwards,
             &mut cleanup,
@@ -179,46 +215,45 @@ impl SshTool {
 
         let commit_result = {
             let mut state = self.lock_state();
-            match state.sessions.get(&session_name) {
-                Some(existing)
-                    if existing.endpoint.format_address() != endpoint.format_address() =>
-                {
-                    Err(SshError::InvalidArgument(format!(
-                        "session `{session_name}` is already open to `{}`; disconnect it first or pick another name",
-                        existing.endpoint.format_address()
-                    )))
-                }
-                _ => state.next_instance_id().map(|instance_id| {
-                    let mut record = ActiveSessionRecord {
-                        instance_id,
-                        name: session_name.clone(),
-                        endpoint: endpoint.clone(),
-                        auth,
-                        proxy_jump,
-                        host_info: Some(host_info),
-                        forwards: Vec::new(),
-                        verified_fingerprint,
-                    };
-                    match state.sessions.entry(session_name) {
-                        Entry::Occupied(mut entry) => {
-                            let existing = entry.get_mut();
-                            record.forwards = std::mem::take(&mut existing.forwards);
-                            record.add_forwards(cleanup.started_forwards());
-                            let public_info = record.to_public_info();
-                            *existing = record;
-                            public_info
-                        }
-                        Entry::Vacant(entry) => {
-                            // Any forward skipped via `active_forwards` is still open on the
-                            // transport because this call held the host lock continuously.
-                            record.add_forwards(&initial_forwards);
-                            let public_info = record.to_public_info();
-                            entry.insert(record);
-                            public_info
-                        }
-                    }
-                }),
+            if let Some(existing) = state.sessions.get(&session_name) {
+                validate_reconnect_compatibility(
+                    &session_name,
+                    existing,
+                    &endpoint,
+                    &auth,
+                    &proxy_jump,
+                )?;
             }
+            state.next_instance_id().map(|instance_id| {
+                let mut record = ActiveSessionRecord {
+                    instance_id,
+                    name: session_name.clone(),
+                    endpoint: endpoint.clone(),
+                    auth,
+                    proxy_jump,
+                    host_info: Some(host_info),
+                    forwards: Vec::new(),
+                    verified_fingerprint,
+                };
+                match state.sessions.entry(session_name) {
+                    Entry::Occupied(mut entry) => {
+                        let existing = entry.get_mut();
+                        record.forwards = std::mem::take(&mut existing.forwards);
+                        record.add_forwards(cleanup.started_forwards());
+                        let public_info = record.to_public_info();
+                        *existing = record;
+                        public_info
+                    }
+                    Entry::Vacant(entry) => {
+                        // Any forward skipped via `active_forwards` is still open on the
+                        // transport because this call held the host lock continuously.
+                        record.add_forwards(&initial_forwards);
+                        let public_info = record.to_public_info();
+                        entry.insert(record);
+                        public_info
+                    }
+                }
+            })
         };
 
         let public_info = commit_result?;
@@ -245,7 +280,12 @@ impl SshTool {
                     "no open SSH session named `{name}`"
                 )));
             };
-            state.queue_cleanup(&record.endpoint, &record.auth, &record.forwards, true);
+            let route = TransportRoute {
+                endpoint: &record.endpoint,
+                auth: &record.auth,
+                proxy_jump: &record.proxy_jump,
+            };
+            state.queue_cleanup(route, &record.forwards, true);
             record.endpoint
         };
 

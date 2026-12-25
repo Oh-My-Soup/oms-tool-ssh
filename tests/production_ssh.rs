@@ -20,12 +20,13 @@ use oms_tool_ssh::{
     ConfinedOpenSshTransport, ControlCommand, ControlMasterArgMode, ControlMasterConfig,
     ControlMasterManager, EphemeralCredentialGuard, InMemorySshCredentialBroker, KnownHostsStore,
     MAX_PERSISTENT_SHELL_COMMAND_BYTES, MAX_PROXY_JUMP_HOPS, MockSshTransport,
-    OpenSshCommandBuilder, OpenSshCommandOptions, OpenSshExecutionMode, PersistentRemoteShell,
-    PersistentShellLimits, PersistentShellManager, PortForwardPolicy, PosixRemoteShell,
-    PresentedHostKey, RemoteFileKind, SSH_TOOL_ID, SshConfigFile, SshCredentialBroker, SshEndpoint,
-    SshError, SshExecOutcome, SshFileTransfer, SshFileTransferConfig, SshForwardType, SshHostInfo,
-    SshPortForward, SshTool, SshToolConfig, SshTransport, TrampPath, TrampPathSyntax,
-    build_framed_shell_packet, parse_port_forward_str, parse_ssh_uri, resolve_ssh_uri,
+    OpenSshCommandBuilder, OpenSshCommandOptions, OpenSshExecutionMode, ParsedShellFrame,
+    PersistentRemoteShell, PersistentShellLimits, PersistentShellManager, PortForwardPolicy,
+    PosixRemoteShell, PresentedHostKey, RemoteFileKind, SSH_TOOL_ID, SshConfigFile,
+    SshCredentialBroker, SshEndpoint, SshError, SshExecOutcome, SshFileTransfer,
+    SshFileTransferConfig, SshForwardType, SshHostInfo, SshPortForward, SshTool, SshToolConfig,
+    SshTransport, TrampPath, TrampPathSyntax, build_framed_shell_packet, parse_port_forward_str,
+    parse_ssh_uri, resolve_ssh_uri,
 };
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
@@ -3235,4 +3236,847 @@ async fn parse_ssh_uri_and_tramp_path_enforce_identical_secret_and_ipv6_guarante
     assert_eq!(resolved.session_name, "[::1]:2222");
     assert_eq!(resolved.endpoint, ipv6_ep);
     assert_eq!(resolved.remote_path, "/tmp");
+}
+
+#[test]
+fn ssh_uri_and_tramp_parse_errors_never_echo_embedded_passwords() {
+    let missing_path_err = parse_ssh_uri("ssh://alice:super-secret-1@host")
+        .expect_err("missing path with embedded password must fail closed");
+    assert!(
+        matches!(missing_path_err, SshError::RawSecretRejected(_)),
+        "expected RawSecretRejected, got {missing_path_err:?}"
+    );
+    assert!(!missing_path_err.to_string().contains("super-secret-1"));
+
+    let encoded_colon_bad_pct = parse_ssh_uri("ssh://alice%3Asuper-secret-2%ZZ@host/etc/hosts")
+        .expect_err("percent-encoded colon with bad escape must fail closed");
+    assert!(
+        matches!(encoded_colon_bad_pct, SshError::RawSecretRejected(_)),
+        "expected RawSecretRejected, got {encoded_colon_bad_pct:?}"
+    );
+    assert!(!encoded_colon_bad_pct.to_string().contains("super-secret-2"));
+
+    let wrong_scheme = parse_ssh_uri("sftp://alice:super-secret-3@host/etc/hosts")
+        .expect_err("non-ssh scheme must fail");
+    assert!(!wrong_scheme.to_string().contains("super-secret-3"));
+
+    let tramp_wrong_scheme = TrampPath::parse("https://alice:super-secret-4@host/etc/hosts")
+        .expect_err("https URI must fail TrampPath::parse");
+    assert!(!tramp_wrong_scheme.to_string().contains("super-secret-4"));
+
+    let bad_path_pct =
+        parse_ssh_uri("ssh://alice@host/%ZZsecret5").expect_err("invalid percent escape must fail");
+    assert!(!bad_path_pct.to_string().contains("secret5"));
+}
+
+struct SymlinkAnsiTransport;
+
+#[async_trait]
+impl SshTransport for SymlinkAnsiTransport {
+    async fn fetch_host_key(&self, _endpoint: &SshEndpoint) -> Result<PresentedHostKey, SshError> {
+        Ok(PresentedHostKey::ed25519_from_raw_32([0x5A; 32]))
+    }
+
+    async fn open_connection(
+        &self,
+        _endpoint: &SshEndpoint,
+        _auth: &AuthMethod,
+        _compat: bool,
+    ) -> Result<SshHostInfo, SshError> {
+        Ok(SshHostInfo::linux_bash())
+    }
+
+    async fn start_forward(
+        &self,
+        _endpoint: &SshEndpoint,
+        _forward: &SshPortForward,
+    ) -> Result<(), SshError> {
+        Ok(())
+    }
+
+    async fn stop_forward(
+        &self,
+        _endpoint: &SshEndpoint,
+        _forward: &SshPortForward,
+    ) -> Result<(), SshError> {
+        Ok(())
+    }
+
+    async fn exec_command(
+        &self,
+        _endpoint: &SshEndpoint,
+        _auth: &AuthMethod,
+        _command: &str,
+        _timeout: Duration,
+        _max_output_bytes: usize,
+        _cancel: &mut CancelSignal,
+    ) -> Result<SshExecOutcome, SshError> {
+        Ok(SshExecOutcome {
+            exit_code: Some(12),
+            stdout: "/tmp/\x1b]52;c;ZGF0YQ==\x07\u{202e}evil.txt\n".to_owned(),
+            stderr: String::new(),
+            timed_out: false,
+            truncated: false,
+        })
+    }
+
+    async fn close_connection(&self, _endpoint: &SshEndpoint) -> Result<(), SshError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn parsed_shell_frame_debug_redacts_captured_env_values_and_symlink_errors_sanitize_ansi() {
+    let mut env = BTreeMap::new();
+    env.insert("API_KEY".to_owned(), "sk-frame-secret-99999".to_owned());
+    let frame = ParsedShellFrame {
+        exit_code: 0,
+        stdout: "ok\n".to_owned(),
+        truncated: false,
+        captured_cwd: Some("/workspace".to_owned()),
+        captured_env: Some(env),
+        state_captured: true,
+    };
+    let debug = format!("{frame:?}");
+    assert!(debug.contains("API_KEY"));
+    assert!(debug.contains("<redacted>"));
+    assert!(
+        !debug.contains("sk-frame-secret-99999"),
+        "ParsedShellFrame Debug leaked secret env value: {debug}"
+    );
+
+    // Remote symlink readlink target with ANSI OSC 52 + bidi override must be sanitized in errors.
+    let key = PresentedHostKey::ed25519_from_raw_32([0x5A; 32]);
+    let mut kh = KnownHostsStore::new();
+    kh.pin_host_key("sym.example", 22, &key);
+    let transfer = SshFileTransfer::new(Arc::new(SymlinkAnsiTransport), Arc::new(kh));
+    let caps = vec![tcp_cap("sym.example", 22)];
+    let err = transfer
+        .read_for_edit(
+            "ssh://sym.example/etc/link",
+            &BTreeMap::new(),
+            &AuthMethod::Agent,
+            None,
+            &caps,
+            &mut CancelSignal::never(),
+        )
+        .await
+        .expect_err("symlink read_for_edit must fail closed");
+    let ssh_msg = err.to_string();
+    let sdk_msg = SdkError::from(err).to_string();
+    for msg in [&ssh_msg, &sdk_msg] {
+        assert!(
+            !msg.contains('\x1b') && !msg.contains('\x07') && !msg.contains('\u{202e}'),
+            "symlink error leaked raw terminal/bidi control characters: {msg:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reconnect_existing_session_rejects_auth_or_proxy_jump_mismatch_without_leaking_forwards() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let key = PresentedHostKey::ed25519_from_raw_32([0x61; 32]);
+    let mut kh = KnownHostsStore::new();
+    kh.pin_host_key("a.example", 22, &key);
+    let mock = MockSshTransport::new();
+    mock.register_host("a.example", 22, key, SshHostInfo::linux_bash());
+    let ssh_cfg = SshConfigFile::parse(
+        r"
+Host via-bastion
+    HostName a.example
+    User alice
+    Port 22
+    ProxyJump jump@bastion.example:2201
+",
+        ConfigTrustLevel::TrustedUser,
+    )
+    .expect("parse ssh config");
+
+    let tool = SshTool::new(
+        SshToolConfig::new(tmp.path())
+            .with_known_hosts(kh)
+            .with_ssh_config(ssh_cfg)
+            .with_transport(Arc::new(mock.clone())),
+    );
+    let caps = vec![
+        tcp_cap("a.example", 22),
+        tcp_cap("bastion.example", 2201),
+        secret_cap("key-one", "ssh://a.example:22"),
+        secret_cap("key-two", "ssh://a.example:22"),
+    ];
+
+    tool.execute(
+        make_invocation(
+            1,
+            serde_json::json!({
+                "op": "connect",
+                "host": "alice@a.example",
+                "name": "box",
+                "key_handle": "key-one",
+                "forward": "D:1090"
+            }),
+            caps.clone(),
+        ),
+        make_ctx(1),
+    )
+    .await
+    .expect("initial connect");
+
+    // Reconnecting the open session with a different auth handle must fail closed.
+    let auth_err = tool
+        .execute(
+            make_invocation(
+                2,
+                serde_json::json!({
+                    "op": "connect",
+                    "host": "alice@a.example",
+                    "name": "box",
+                    "key_handle": "key-two"
+                }),
+                caps.clone(),
+            ),
+            make_ctx(2),
+        )
+        .await
+        .expect_err("auth change on open session must fail closed");
+    assert!(
+        matches!(auth_err, SdkError::InvalidArgument(_)),
+        "{auth_err:?}"
+    );
+
+    // Reconnecting the open session with a different ProxyJump route must also fail closed.
+    let jump_err = tool
+        .execute(
+            make_invocation(
+                3,
+                serde_json::json!({
+                    "op": "connect",
+                    "host": "via-bastion",
+                    "name": "box",
+                    "key_handle": "key-one"
+                }),
+                caps.clone(),
+            ),
+            make_ctx(3),
+        )
+        .await
+        .expect_err("ProxyJump change on open session must fail closed");
+    assert!(
+        matches!(jump_err, SdkError::InvalidArgument(_)),
+        "{jump_err:?}"
+    );
+
+    // Original session and its forward remain intact.
+    let listed = tool
+        .execute(
+            make_invocation(4, serde_json::json!({ "op": "list" }), caps),
+            make_ctx(4),
+        )
+        .await
+        .expect("list");
+    assert_eq!(listed.details_json["sessions"][0]["auth"], "key");
+    assert_eq!(
+        listed.details_json["sessions"][0]["forwards"][0]["listenPort"],
+        1090
+    );
+}
+
+type RecordedStoppedForward = (Option<String>, String, Vec<String>, u16);
+type RecordedClosedAuth = (Option<String>, String, Vec<String>);
+
+#[tokio::test]
+async fn unforward_and_disconnect_stop_forwards_scoped_by_user_auth_and_proxy_jump() {
+    #[derive(Default)]
+    struct RecordedForwardTransport {
+        stopped_forwards: std::sync::Mutex<Vec<RecordedStoppedForward>>,
+        closed_auths: std::sync::Mutex<Vec<RecordedClosedAuth>>,
+    }
+
+    #[async_trait]
+    impl SshTransport for RecordedForwardTransport {
+        async fn fetch_host_key(
+            &self,
+            _endpoint: &SshEndpoint,
+        ) -> Result<PresentedHostKey, SshError> {
+            Ok(PresentedHostKey::ed25519_from_raw_32([0x62; 32]))
+        }
+
+        async fn open_connection(
+            &self,
+            _endpoint: &SshEndpoint,
+            _auth: &AuthMethod,
+            _compat: bool,
+        ) -> Result<SshHostInfo, SshError> {
+            Ok(SshHostInfo::linux_bash())
+        }
+
+        async fn start_forward(
+            &self,
+            _endpoint: &SshEndpoint,
+            _forward: &SshPortForward,
+        ) -> Result<(), SshError> {
+            Ok(())
+        }
+
+        async fn stop_forward(
+            &self,
+            _endpoint: &SshEndpoint,
+            _forward: &SshPortForward,
+        ) -> Result<(), SshError> {
+            Ok(())
+        }
+
+        async fn stop_forward_with_auth_and_proxy_jump(
+            &self,
+            endpoint: &SshEndpoint,
+            auth: &AuthMethod,
+            proxy_jump: &[SshEndpoint],
+            forward: &SshPortForward,
+        ) -> Result<(), SshError> {
+            let hops = proxy_jump.iter().map(SshEndpoint::format_address).collect();
+            self.stopped_forwards.lock().unwrap().push((
+                endpoint.username.clone(),
+                auth.public_kind().to_owned(),
+                hops,
+                forward.listen_port,
+            ));
+            Ok(())
+        }
+
+        async fn exec_command(
+            &self,
+            _endpoint: &SshEndpoint,
+            _auth: &AuthMethod,
+            _command: &str,
+            _timeout: Duration,
+            _max_output_bytes: usize,
+            _cancel: &mut CancelSignal,
+        ) -> Result<SshExecOutcome, SshError> {
+            Ok(SshExecOutcome {
+                exit_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+                timed_out: false,
+                truncated: false,
+            })
+        }
+
+        async fn close_session_auth_with_proxy_jump(
+            &self,
+            endpoint: &SshEndpoint,
+            auth: &AuthMethod,
+            proxy_jump: &[SshEndpoint],
+        ) -> Result<(), SshError> {
+            let hops = proxy_jump.iter().map(SshEndpoint::format_address).collect();
+            self.closed_auths.lock().unwrap().push((
+                endpoint.username.clone(),
+                auth.public_kind().to_owned(),
+                hops,
+            ));
+            Ok(())
+        }
+
+        async fn close_connection(&self, _endpoint: &SshEndpoint) -> Result<(), SshError> {
+            Ok(())
+        }
+
+        fn isolates_forwards_by_route(&self) -> bool {
+            true
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let key = PresentedHostKey::ed25519_from_raw_32([0x62; 32]);
+    let mut kh = KnownHostsStore::new();
+    kh.pin_host_key("shared.example", 22, &key);
+    let transport = Arc::new(RecordedForwardTransport::default());
+    let tool = SshTool::new(
+        SshToolConfig::new(tmp.path())
+            .with_known_hosts(kh)
+            .with_transport(Arc::clone(&transport) as Arc<dyn SshTransport>),
+    );
+    let caps = vec![
+        tcp_cap("shared.example", 22),
+        secret_cap("alice-key", "ssh://shared.example:22"),
+        secret_cap("bob-key", "ssh://shared.example:22"),
+    ];
+
+    tool.execute(
+        make_invocation(
+            1,
+            serde_json::json!({
+                "op": "connect",
+                "host": "alice@shared.example",
+                "name": "s1",
+                "key_handle": "alice-key",
+                "forward": "D:1091"
+            }),
+            caps.clone(),
+        ),
+        make_ctx(1),
+    )
+    .await
+    .expect("connect s1");
+    tool.execute(
+        make_invocation(
+            2,
+            serde_json::json!({
+                "op": "connect",
+                "host": "bob@shared.example",
+                "name": "s2",
+                "key_handle": "bob-key",
+                "forward": "D:1091"
+            }),
+            caps.clone(),
+        ),
+        make_ctx(2),
+    )
+    .await
+    .expect("connect s2");
+
+    // Unforwarding on s1 must stop alice's transport forward even though bob holds D:1091.
+    tool.execute(
+        make_invocation(
+            3,
+            serde_json::json!({ "op": "unforward", "name": "s1", "forward": "D:1091" }),
+            caps.clone(),
+        ),
+        make_ctx(3),
+    )
+    .await
+    .expect("unforward s1");
+    assert_eq!(
+        *transport.stopped_forwards.lock().unwrap(),
+        vec![(Some("alice".to_owned()), "key".to_owned(), Vec::new(), 1091)]
+    );
+
+    // Re-add forward on s1 and disconnect s1: s1's forward and auth master must both tear down.
+    tool.execute(
+        make_invocation(
+            4,
+            serde_json::json!({ "op": "forward", "name": "s1", "forward": "D:1091" }),
+            caps.clone(),
+        ),
+        make_ctx(4),
+    )
+    .await
+    .expect("forward s1");
+    tool.execute(
+        make_invocation(
+            5,
+            serde_json::json!({ "op": "disconnect", "name": "s1" }),
+            caps,
+        ),
+        make_ctx(5),
+    )
+    .await
+    .expect("disconnect s1");
+    assert_eq!(transport.stopped_forwards.lock().unwrap().len(), 2);
+    assert_eq!(
+        *transport.closed_auths.lock().unwrap(),
+        vec![(Some("alice".to_owned()), "key".to_owned(), Vec::new())]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn proxy_jump_and_direct_sibling_sessions_isolate_forwards_and_control_master() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let kh_file = tmp.path().join("known_hosts");
+    let log_file = tmp.path().join("sibling_jump_argv.log");
+    let key = PresentedHostKey::ed25519_from_raw_32([0x63; 32]);
+    let mut kh = KnownHostsStore::new();
+    kh.pin_host_key("10.90.0.10", 22, &key);
+    fs::write(&kh_file, key.to_known_hosts_line("10.90.0.10", 22)).unwrap();
+
+    // 1. Unit-level ControlMaster socket isolation across ProxyJump routes.
+    let cm_manager = Arc::new(ControlMasterManager::ephemeral(60).expect("ephemeral cm"));
+    let ep = SshEndpoint {
+        host: "10.90.0.10".to_owned(),
+        username: Some("deploy".to_owned()),
+        port: 22,
+        explicit_port: false,
+    };
+    let jump_a = vec![SshEndpoint {
+        host: "10.90.0.254".to_owned(),
+        username: Some("jump1".to_owned()),
+        port: 2201,
+        explicit_port: true,
+    }];
+    let jump_b = vec![SshEndpoint {
+        host: "10.90.0.253".to_owned(),
+        username: Some("jump2".to_owned()),
+        port: 2202,
+        explicit_port: true,
+    }];
+    let sock_direct = cm_manager
+        .socket_path_for_with_proxy_jump(&ep, &AuthMethod::Agent, &[])
+        .expect("direct socket");
+    let sock_jump_a = cm_manager
+        .socket_path_for_with_proxy_jump(&ep, &AuthMethod::Agent, &jump_a)
+        .expect("jump A socket");
+    let sock_jump_b = cm_manager
+        .socket_path_for_with_proxy_jump(&ep, &AuthMethod::Agent, &jump_b)
+        .expect("jump B socket");
+    assert_ne!(sock_direct, sock_jump_a);
+    assert_ne!(sock_jump_a, sock_jump_b);
+    assert_ne!(sock_direct, sock_jump_b);
+
+    // 2. End-to-end SshTool connect + forward with both bastioned and direct sessions on same host.
+    let fake_ssh = tmp.path().join("fake_sibling_ssh");
+    fs::write(
+        &fake_ssh,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    -N) exec sleep 30 ;;\n  esac\ndone\nprintf 'Linux\\n'\n",
+            log_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_ssh, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let ssh_cfg = SshConfigFile::parse(
+        r"
+Host via-bastion
+    HostName 10.90.0.10
+    User deploy
+    ProxyJump jump1@10.90.0.254:2201
+
+Host direct-target
+    HostName 10.90.0.10
+    User deploy
+    ProxyJump none
+",
+        ConfigTrustLevel::TrustedUser,
+    )
+    .expect("parse ssh_config");
+
+    let transport = Arc::new(
+        ConfinedOpenSshTransport::new(
+            OpenSshCommandBuilder::new(&fake_ssh, &kh_file),
+            tmp.path(),
+            OpenSshExecutionMode::CleanEnvProcess,
+        )
+        .with_control_master(Arc::clone(&cm_manager)),
+    );
+    transport.register_scanned_host_key("10.90.0.10", 22, key.clone());
+
+    let tool = SshTool::new(
+        SshToolConfig::new(tmp.path())
+            .with_known_hosts(kh)
+            .with_ssh_config(ssh_cfg)
+            .with_transport(Arc::clone(&transport) as Arc<dyn SshTransport>),
+    );
+    let caps = vec![tcp_cap("10.90.0.10", 22), tcp_cap("10.90.0.254", 2201)];
+
+    // Connect bastioned session first, then direct session on the exact same (host, port, user).
+    tool.execute(
+        make_invocation(
+            1,
+            serde_json::json!({ "op": "connect", "host": "via-bastion", "name": "bastioned" }),
+            caps.clone(),
+        ),
+        make_ctx(1),
+    )
+    .await
+    .expect("connect bastioned");
+    tool.execute(
+        make_invocation(
+            2,
+            serde_json::json!({ "op": "connect", "host": "direct-target", "name": "direct" }),
+            caps.clone(),
+        ),
+        make_ctx(2),
+    )
+    .await
+    .expect("connect direct");
+
+    // Both ControlMasters exist simultaneously with distinct socket paths!
+    let cm_bastioned = cm_manager
+        .master_for_with_proxy_jump(&ep, &AuthMethod::Agent, &jump_a)
+        .expect("bastioned master must remain registered");
+    let cm_direct = cm_manager
+        .master_for_with_proxy_jump(&ep, &AuthMethod::Agent, &[])
+        .expect("direct master must be registered separately");
+    assert_ne!(cm_bastioned.socket_path, cm_direct.socket_path);
+
+    // Forward the SAME spec on BOTH bastioned and direct sessions: unforwarding on bastioned MUST
+    // still send `-O cancel` to bastioned's ControlMaster socket even while direct still holds it.
+    tool.execute(
+        make_invocation(
+            3,
+            serde_json::json!({ "op": "forward", "name": "bastioned", "forward": "D:1092" }),
+            caps.clone(),
+        ),
+        make_ctx(3),
+    )
+    .await
+    .expect("forward bastioned");
+
+    tool.execute(
+        make_invocation(
+            4,
+            serde_json::json!({ "op": "forward", "name": "direct", "forward": "D:1092" }),
+            caps.clone(),
+        ),
+        make_ctx(4),
+    )
+    .await
+    .expect("forward direct");
+
+    tool.execute(
+        make_invocation(
+            50,
+            serde_json::json!({ "op": "unforward", "name": "bastioned", "forward": "D:1092" }),
+            caps.clone(),
+        ),
+        make_ctx(50),
+    )
+    .await
+    .expect("unforward bastioned");
+
+    let log = fs::read_to_string(&log_file).unwrap();
+    let bastioned_sock_arg = format!("-oControlPath={}", cm_bastioned.socket_path.display());
+    let direct_sock_arg = format!("-oControlPath={}", cm_direct.socket_path.display());
+    assert!(
+        log.lines().any(|line| line.contains("-O forward")
+            && line.contains("-D 127.0.0.1:1092")
+            && line.contains(&bastioned_sock_arg)),
+        "bastioned forward did not target bastioned ControlMaster socket:\n{log}"
+    );
+    assert!(
+        log.lines().any(|line| line.contains("-O forward")
+            && line.contains("-D 127.0.0.1:1092")
+            && line.contains(&direct_sock_arg)),
+        "direct forward did not target direct ControlMaster socket:\n{log}"
+    );
+    assert!(
+        log.lines().any(|line| line.contains("-O cancel")
+            && line.contains("-D 127.0.0.1:1092")
+            && line.contains(&bastioned_sock_arg)),
+        "unforwarding bastioned session skipped `-O cancel` due to direct sibling:\n{log}"
+    );
+    assert!(
+        log.lines().any(|line| line.contains(&direct_sock_arg)
+            && line.contains("-oProxyJump=none")
+            && !line.contains("10.90.0.254")),
+        "direct session must use ProxyJump=none and never inherit bastion:\n{log}"
+    );
+    assert!(
+        log.lines().any(|line| line.contains(&bastioned_sock_arg)
+            && line.contains("-oProxyJump=jump1@10.90.0.254:2201")),
+        "bastioned connect did not pass bastion ProxyJump:\n{log}"
+    );
+
+    // Cleanly disconnect both sessions.
+    tool.execute(
+        make_invocation(
+            5,
+            serde_json::json!({ "op": "disconnect", "name": "bastioned" }),
+            caps.clone(),
+        ),
+        make_ctx(5),
+    )
+    .await
+    .expect("disconnect bastioned");
+    assert!(
+        cm_manager
+            .master_for_with_proxy_jump(&ep, &AuthMethod::Agent, &[])
+            .is_some(),
+        "disconnecting bastioned session must not close sibling direct ControlMaster"
+    );
+    tool.execute(
+        make_invocation(
+            6,
+            serde_json::json!({ "op": "disconnect", "name": "direct" }),
+            caps.clone(),
+        ),
+        make_ctx(6),
+    )
+    .await
+    .expect("disconnect direct");
+
+    // 3. Dedicated-process forward (no ControlMaster): connecting a direct sibling MUST NOT
+    //    clobber the bastioned session's ProxyJump on subsequent `op="forward"` calls.
+    let ded_log_file = tmp.path().join("dedicated_sibling_jump.log");
+    let fake_ded_ssh = tmp.path().join("fake_dedicated_sibling_ssh");
+    fs::write(
+        &fake_ded_ssh,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    -N) exec sleep 30 ;;\n  esac\ndone\nprintf 'Linux\\n'\n",
+            ded_log_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_ded_ssh, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut kh_ded = KnownHostsStore::new();
+    kh_ded.pin_host_key("10.90.0.10", 22, &key);
+    let ded_transport = Arc::new(ConfinedOpenSshTransport::new(
+        OpenSshCommandBuilder::new(&fake_ded_ssh, &kh_file),
+        tmp.path(),
+        OpenSshExecutionMode::CleanEnvProcess,
+    ));
+    ded_transport.register_scanned_host_key("10.90.0.10", 22, key);
+    let ssh_cfg_ded = SshConfigFile::parse(
+        r"
+Host via-bastion
+    HostName 10.90.0.10
+    User deploy
+    ProxyJump jump1@10.90.0.254:2201
+
+Host direct-target
+    HostName 10.90.0.10
+    User deploy
+    ProxyJump none
+",
+        ConfigTrustLevel::TrustedUser,
+    )
+    .expect("parse ssh_config");
+    let ded_tool = SshTool::new(
+        SshToolConfig::new(tmp.path())
+            .with_known_hosts(kh_ded)
+            .with_ssh_config(ssh_cfg_ded)
+            .with_transport(Arc::clone(&ded_transport) as Arc<dyn SshTransport>),
+    );
+    ded_tool
+        .execute(
+            make_invocation(
+                10,
+                serde_json::json!({ "op": "connect", "host": "via-bastion", "name": "bastioned" }),
+                caps.clone(),
+            ),
+            make_ctx(10),
+        )
+        .await
+        .expect("connect bastioned dedicated");
+    ded_tool
+        .execute(
+            make_invocation(
+                11,
+                serde_json::json!({ "op": "connect", "host": "direct-target", "name": "direct" }),
+                caps.clone(),
+            ),
+            make_ctx(11),
+        )
+        .await
+        .expect("connect direct dedicated");
+    ded_tool
+        .execute(
+            make_invocation(
+                12,
+                serde_json::json!({ "op": "forward", "name": "bastioned", "forward": "D:1094" }),
+                caps.clone(),
+            ),
+            make_ctx(12),
+        )
+        .await
+        .expect("forward bastioned dedicated");
+    ded_tool
+        .execute(
+            make_invocation(
+                13,
+                serde_json::json!({ "op": "forward", "name": "direct", "forward": "D:1095" }),
+                caps.clone(),
+            ),
+            make_ctx(13),
+        )
+        .await
+        .expect("forward direct dedicated");
+    let ded_log = fs::read_to_string(&ded_log_file).unwrap();
+    assert!(
+        ded_log
+            .lines()
+            .any(|line| line.contains("-D 127.0.0.1:1094")
+                && line.contains("-oProxyJump=jump1@10.90.0.254:2201")),
+        "bastioned dedicated forward lost ProxyJump after direct sibling connected:\n{ded_log}"
+    );
+    assert!(
+        ded_log
+            .lines()
+            .any(|line| line.contains("-D 127.0.0.1:1095")
+                && line.contains("-oProxyJump=none")
+                && !line.contains("10.90.0.254")),
+        "direct dedicated forward unexpectedly inherited bastion ProxyJump:\n{ded_log}"
+    );
+    ded_tool
+        .execute(
+            make_invocation(
+                14,
+                serde_json::json!({ "op": "disconnect", "name": "bastioned" }),
+                caps.clone(),
+            ),
+            make_ctx(14),
+        )
+        .await
+        .expect("disconnect bastioned dedicated");
+    ded_tool
+        .execute(
+            make_invocation(
+                15,
+                serde_json::json!({ "op": "disconnect", "name": "direct" }),
+                caps,
+            ),
+            make_ctx(15),
+        )
+        .await
+        .expect("disconnect direct dedicated");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn persistent_remote_shell_drains_large_stderr_without_deadlocking() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let kh_file = tmp.path().join("known_hosts");
+    let key = PresentedHostKey::ed25519_from_raw_32([0x64; 32]);
+    fs::write(&kh_file, key.to_known_hosts_line("stderr.example", 22)).unwrap();
+
+    // Fake `ssh` emits 256 KiB to stderr (exceeding both 16 KiB macOS and 64 KiB Linux pipe
+    // buffers) before executing the remote `sh -s` command. Without continuous stderr draining
+    // this deadlocks in write(2).
+    let fake_ssh = tmp.path().join("fake_noisy_stderr_ssh");
+    fs::write(
+        &fake_ssh,
+        "#!/bin/sh\ndd if=/dev/zero bs=1024 count=256 2>/dev/null | tr '\\0' 'E' >&2\ncmd=\"\"\nfor arg in \"$@\"; do cmd=\"$arg\"; done\nexec /bin/sh -c \"$cmd\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_ssh, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let transport = Arc::new(ConfinedOpenSshTransport::new(
+        OpenSshCommandBuilder::new(&fake_ssh, &kh_file),
+        tmp.path(),
+        OpenSshExecutionMode::CleanEnvProcess,
+    ));
+    let endpoint = SshEndpoint {
+        host: "stderr.example".to_owned(),
+        username: Some("ops".to_owned()),
+        port: 22,
+        explicit_port: false,
+    };
+
+    let mut shell = PersistentRemoteShell::connect_via_openssh(
+        &transport,
+        &endpoint,
+        &AuthMethod::Agent,
+        PosixRemoteShell::Sh,
+        PersistentShellLimits::default(),
+    )
+    .await
+    .expect("spawn persistent shell");
+
+    let mut cancel = CancelSignal::never();
+    let outcome = shell
+        .execute(
+            "printf 'stderr-drained-ok\\n'",
+            Duration::from_secs(5),
+            &mut cancel,
+        )
+        .await
+        .expect("exec must complete without stderr pipe deadlock");
+    assert_eq!(outcome.exit_code, Some(0));
+    assert_eq!(outcome.stdout, "stderr-drained-ok\n");
+    shell.close().await;
 }

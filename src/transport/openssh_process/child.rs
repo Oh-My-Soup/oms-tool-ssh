@@ -178,6 +178,7 @@ pub(super) enum TunnelKind {
 pub(super) struct ActiveTunnel {
     pub(super) endpoint: SshEndpoint,
     pub(super) auth: AuthMethod,
+    pub(super) proxy_jump: Vec<SshEndpoint>,
     pub(super) forward: SshPortForward,
     pub(super) kind: TunnelKind,
 }
@@ -191,15 +192,38 @@ pub(super) struct ExtraConfinementAccess<'a> {
 
 pub(crate) struct SpawnedShellProcessChild {
     child: SpawnedChild,
+    /// Continuously drains the child's piped `stderr` so OpenSSH warnings, banners, or keepalive
+    /// diagnostics exceeding the OS pipe buffer (16-64 KiB) can never deadlock `write(2)`.
+    stderr_drain: Option<JoinHandle<()>>,
 }
 
 impl SpawnedShellProcessChild {
-    pub(super) fn new(child: SpawnedChild) -> Self {
-        Self { child }
+    pub(super) fn new(mut child: SpawnedChild) -> Self {
+        let stderr_drain = child.take_stderr().map(|mut stderr| {
+            tokio::spawn(async move {
+                let mut sink = [0u8; 4096];
+                while matches!(stderr.read(&mut sink).await, Ok(read) if read > 0) {}
+            })
+        });
+        Self {
+            child,
+            stderr_drain,
+        }
     }
 
     pub(crate) async fn kill_tree(&mut self) {
         self.child.kill_tree().await;
+        if let Some(handle) = self.stderr_drain.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for SpawnedShellProcessChild {
+    fn drop(&mut self) {
+        if let Some(handle) = self.stderr_drain.take() {
+            handle.abort();
+        }
     }
 }
 

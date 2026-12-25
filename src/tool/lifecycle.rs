@@ -52,7 +52,23 @@ impl fmt::Debug for ActiveSessionRecord {
     }
 }
 
+/// Borrowed transport identity `(endpoint, auth, proxy_jump)` identifying a unique OpenSSH
+/// tunnel / `ControlMaster` route so sibling credentials or jump routes never collide.
+#[derive(Clone, Copy)]
+pub(super) struct TransportRoute<'scope> {
+    pub(super) endpoint: &'scope SshEndpoint,
+    pub(super) auth: &'scope AuthMethod,
+    pub(super) proxy_jump: &'scope [SshEndpoint],
+}
+
 impl ActiveSessionRecord {
+    pub(super) fn matches_transport_route(&self, route: TransportRoute<'_>) -> bool {
+        self.endpoint.is_same_host(route.endpoint)
+            && self.endpoint.username == route.endpoint.username
+            && self.auth == *route.auth
+            && self.proxy_jump == route.proxy_jump
+    }
+
     pub(super) fn add_forwards(&mut self, started: &[SshPortForward]) {
         for forward in started {
             if !self.forwards.contains(forward) {
@@ -74,10 +90,13 @@ impl ActiveSessionRecord {
     }
 }
 
+type QueuedForward = (SshEndpoint, AuthMethod, Vec<SshEndpoint>, SshPortForward);
+type QueuedAuthRoute = (SshEndpoint, AuthMethod, Vec<SshEndpoint>);
+
 pub(super) struct PendingHostCleanup {
     endpoint: SshEndpoint,
-    forwards: Vec<(SshEndpoint, AuthMethod, SshPortForward)>,
-    closed_auths: Vec<(SshEndpoint, AuthMethod)>,
+    forwards: Vec<QueuedForward>,
+    closed_auths: Vec<QueuedAuthRoute>,
     close_if_unused: bool,
 }
 
@@ -93,19 +112,27 @@ impl PendingHostCleanup {
 
     fn merge(
         &mut self,
-        endpoint: &SshEndpoint,
-        auth: &AuthMethod,
+        route: TransportRoute<'_>,
         forwards: &[SshPortForward],
         close_if_unused: bool,
     ) {
         for forward in forwards {
-            let entry = (endpoint.clone(), auth.clone(), forward.clone());
+            let entry = (
+                route.endpoint.clone(),
+                route.auth.clone(),
+                route.proxy_jump.to_vec(),
+                forward.clone(),
+            );
             if !self.forwards.contains(&entry) {
                 self.forwards.push(entry);
             }
         }
         if close_if_unused {
-            let auth_entry = (endpoint.clone(), auth.clone());
+            let auth_entry = (
+                route.endpoint.clone(),
+                route.auth.clone(),
+                route.proxy_jump.to_vec(),
+            );
             if !self.closed_auths.contains(&auth_entry) {
                 self.closed_auths.push(auth_entry);
             }
@@ -115,8 +142,8 @@ impl PendingHostCleanup {
 
     fn merge_raw(
         &mut self,
-        forwards: &[(SshEndpoint, AuthMethod, SshPortForward)],
-        closed_auths: &[(SshEndpoint, AuthMethod)],
+        forwards: &[QueuedForward],
+        closed_auths: &[QueuedAuthRoute],
         close_if_unused: bool,
     ) {
         for entry in forwards {
@@ -158,27 +185,26 @@ impl SessionState {
 
     pub(super) fn queue_cleanup(
         &mut self,
-        endpoint: &SshEndpoint,
-        auth: &AuthMethod,
+        route: TransportRoute<'_>,
         forwards: &[SshPortForward],
         close_if_unused: bool,
     ) {
         if forwards.is_empty() && !close_if_unused {
             return;
         }
-        let key = host_key(endpoint);
+        let key = host_key(route.endpoint);
         let entry = self
             .pending_cleanup
             .entry(key)
-            .or_insert_with(|| PendingHostCleanup::new(endpoint.clone()));
-        entry.merge(endpoint, auth, forwards, close_if_unused);
+            .or_insert_with(|| PendingHostCleanup::new(route.endpoint.clone()));
+        entry.merge(route, forwards, close_if_unused);
     }
 
     fn queue_cleanup_raw(
         &mut self,
         endpoint: &SshEndpoint,
-        forwards: &[(SshEndpoint, AuthMethod, SshPortForward)],
-        closed_auths: &[(SshEndpoint, AuthMethod)],
+        forwards: &[QueuedForward],
+        closed_auths: &[QueuedAuthRoute],
         close_if_unused: bool,
     ) {
         if forwards.is_empty() && closed_auths.is_empty() && !close_if_unused {
@@ -230,6 +256,7 @@ pub(super) struct PendingCleanupGuard {
     state: Arc<Mutex<SessionState>>,
     endpoint: SshEndpoint,
     auth: AuthMethod,
+    proxy_jump: Vec<SshEndpoint>,
     started_forwards: Vec<SshPortForward>,
     in_flight_forward: Option<SshPortForward>,
     close_if_unused: bool,
@@ -239,14 +266,14 @@ pub(super) struct PendingCleanupGuard {
 impl PendingCleanupGuard {
     pub(super) fn new(
         state: &Arc<Mutex<SessionState>>,
-        endpoint: &SshEndpoint,
-        auth: &AuthMethod,
+        route: TransportRoute<'_>,
         close_if_unused: bool,
     ) -> Self {
         Self {
             state: Arc::clone(state),
-            endpoint: endpoint.clone(),
-            auth: auth.clone(),
+            endpoint: route.endpoint.clone(),
+            auth: route.auth.clone(),
+            proxy_jump: route.proxy_jump.to_vec(),
             started_forwards: Vec::new(),
             in_flight_forward: None,
             close_if_unused,
@@ -291,12 +318,12 @@ impl Drop for PendingCleanupGuard {
             }
         }
         let mut state = lock_session_state(&self.state);
-        state.queue_cleanup(
-            &self.endpoint,
-            &self.auth,
-            &self.started_forwards,
-            self.close_if_unused,
-        );
+        let route = TransportRoute {
+            endpoint: &self.endpoint,
+            auth: &self.auth,
+            proxy_jump: &self.proxy_jump,
+        };
+        state.queue_cleanup(route, &self.started_forwards, self.close_if_unused);
     }
 }
 
@@ -306,8 +333,8 @@ impl Drop for PendingCleanupGuard {
 struct DrainCleanupGuard {
     state: Arc<Mutex<SessionState>>,
     endpoint: SshEndpoint,
-    remaining_forwards: VecDeque<(SshEndpoint, AuthMethod, SshPortForward)>,
-    remaining_auths: VecDeque<(SshEndpoint, AuthMethod)>,
+    remaining_forwards: VecDeque<QueuedForward>,
+    remaining_auths: VecDeque<QueuedAuthRoute>,
     close_if_unused: bool,
 }
 
@@ -417,18 +444,29 @@ impl SshTool {
             })
     }
 
-    fn is_forward_in_use(&self, endpoint: &SshEndpoint, forward: &SshPortForward) -> bool {
+    pub(super) fn session_shares_forward_route(
+        &self,
+        session: &ActiveSessionRecord,
+        route: TransportRoute<'_>,
+    ) -> bool {
+        if self.config.transport.isolates_forwards_by_route() {
+            session.matches_transport_route(route)
+        } else {
+            session.endpoint.is_same_host(route.endpoint)
+        }
+    }
+
+    fn is_forward_in_use(&self, route: TransportRoute<'_>, forward: &SshPortForward) -> bool {
         self.lock_state().sessions.values().any(|session| {
-            session.endpoint.is_same_host(endpoint) && session.forwards.contains(forward)
+            self.session_shares_forward_route(session, route) && session.forwards.contains(forward)
         })
     }
 
-    fn is_session_auth_in_use(&self, endpoint: &SshEndpoint, auth: &AuthMethod) -> bool {
-        self.lock_state().sessions.values().any(|session| {
-            session.endpoint.is_same_host(endpoint)
-                && session.endpoint.username == endpoint.username
-                && session.auth == *auth
-        })
+    fn is_session_auth_in_use(&self, route: TransportRoute<'_>) -> bool {
+        self.lock_state()
+            .sessions
+            .values()
+            .any(|session| session.matches_transport_route(route))
     }
 
     /// Close the connection to the host of `endpoint` while holding its host lock, unless a
@@ -461,8 +499,7 @@ impl SshTool {
     pub(super) async fn start_forwards_locked(
         &self,
         _host_guard: &HostLockGuard,
-        endpoint: &SshEndpoint,
-        auth: &AuthMethod,
+        route: TransportRoute<'_>,
         active: &[SshPortForward],
         requested: &[SshPortForward],
         cleanup: &mut PendingCleanupGuard,
@@ -475,7 +512,13 @@ impl SshTool {
             if let Err(error) = self
                 .config
                 .transport
-                .start_forward_with_auth(endpoint, auth, forward, self.config.forward_policy)
+                .start_forward_with_auth_and_proxy_jump(
+                    route.endpoint,
+                    route.auth,
+                    route.proxy_jump,
+                    forward,
+                    self.config.forward_policy,
+                )
                 .await
             {
                 cleanup.clear_in_flight_forward();
@@ -505,8 +548,14 @@ impl SshTool {
             guard.remaining_forwards.clear();
             return;
         }
-        while let Some((ep, auth, forward)) = guard.remaining_forwards.front().cloned() {
-            if !self.is_forward_in_use(&ep, &forward) {
+        while let Some((ep, auth, proxy_jump, forward)) = guard.remaining_forwards.front().cloned()
+        {
+            let route = TransportRoute {
+                endpoint: &ep,
+                auth: &auth,
+                proxy_jump: &proxy_jump,
+            };
+            if !self.is_forward_in_use(route, &forward) {
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "best effort; closing the connection ends every forward"
@@ -514,7 +563,7 @@ impl SshTool {
                 let _ = self
                     .config
                     .transport
-                    .stop_forward_with_auth(&ep, &auth, &forward)
+                    .stop_forward_with_auth_and_proxy_jump(&ep, &auth, &proxy_jump, &forward)
                     .await;
             }
             guard.remaining_forwards.pop_front();
@@ -550,13 +599,22 @@ impl SshTool {
             if closed_host {
                 guard.remaining_auths.clear();
             } else {
-                while let Some((ep, auth)) = guard.remaining_auths.front().cloned() {
-                    if !self.is_session_auth_in_use(&ep, &auth) {
+                while let Some((ep, auth, proxy_jump)) = guard.remaining_auths.front().cloned() {
+                    let route = TransportRoute {
+                        endpoint: &ep,
+                        auth: &auth,
+                        proxy_jump: &proxy_jump,
+                    };
+                    if !self.is_session_auth_in_use(route) {
                         #[expect(
                             clippy::let_underscore_must_use,
                             reason = "best-effort teardown of disconnected sibling credential master while other sessions remain open on host"
                         )]
-                        let _ = self.config.transport.close_session_auth(&ep, &auth).await;
+                        let _ = self
+                            .config
+                            .transport
+                            .close_session_auth_with_proxy_jump(&ep, &auth, &proxy_jump)
+                            .await;
                     }
                     guard.remaining_auths.pop_front();
                 }

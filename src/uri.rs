@@ -46,15 +46,15 @@ fn percent_decode(input: &str) -> Result<String, SshError> {
     while let Some((&byte, tail)) = remaining.split_first() {
         if byte == b'%' {
             let [high_digit, low_digit, after_escape @ ..] = tail else {
-                return Err(SshError::InvalidArgument(format!(
-                    "truncated percent-escape in SSH URI `{input}`"
-                )));
+                return Err(SshError::InvalidArgument(
+                    "truncated percent-escape in SSH URI".to_owned(),
+                ));
             };
             let hi = hex_val(*high_digit).ok_or_else(|| {
-                SshError::InvalidArgument(format!("invalid percent-escape in `{input}`"))
+                SshError::InvalidArgument("invalid percent-escape in SSH URI".to_owned())
             })?;
             let lo = hex_val(*low_digit).ok_or_else(|| {
-                SshError::InvalidArgument(format!("invalid percent-escape in `{input}`"))
+                SshError::InvalidArgument("invalid percent-escape in SSH URI".to_owned())
             })?;
             let decoded_byte = (hi << 4) | lo;
             if decoded_byte == 0 {
@@ -89,6 +89,30 @@ const fn hex_val(byte: u8) -> Option<u8> {
     }
 }
 
+fn contains_percent_encoded_colon(userinfo: &str) -> bool {
+    userinfo
+        .as_bytes()
+        .windows(3)
+        .any(|win| matches!(win, [b'%', b'3', b'a' | b'A']))
+}
+
+fn reject_embedded_uri_password(authority_encoded: &str) -> Result<(), SshError> {
+    if let Some((userinfo, _)) = authority_encoded.rsplit_once('@') {
+        if userinfo.is_empty() {
+            return Err(SshError::InvalidArgument(
+                "ssh:// URI contains empty username before `@`".to_owned(),
+            ));
+        }
+        if userinfo.contains(':') || contains_percent_encoded_colon(userinfo) {
+            return Err(SshError::RawSecretRejected(
+                "ssh:// forbids embedding passwords in URLs (R19); open a named session with opaque SecretHandleId instead"
+                    .to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Parse an `ssh://<session-or-host>/<absolute-path>` URI (or single-hop `/ssh:host:/path` TRAMP string).
 pub fn parse_ssh_uri(input: &str) -> Result<ParsedSshUri, SshError> {
     validate_no_control_chars(input, "SSH URI")?;
@@ -106,10 +130,16 @@ pub fn parse_ssh_uri(input: &str) -> Result<ParsedSshUri, SshError> {
         .strip_prefix("ssh://")
         .or_else(|| input.strip_prefix("SSH://"))
         .ok_or_else(|| {
-            SshError::InvalidArgument(format!(
-                "expected `ssh://<session-or-host>/<absolute-path>`, got `{input}`"
-            ))
+            SshError::InvalidArgument(
+                "expected `ssh://<session-or-host>/<absolute-path>`".to_owned(),
+            )
         })?;
+
+    // Check for forbidden password in userinfo BEFORE missing-path, query/fragment, or
+    // percent-decode errors so embedded passwords (literal `:` or percent-encoded `%3A`) are
+    // rejected as `RawSecretRejected` and never echoed in diagnostics (`R19`).
+    let authority_head = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    reject_embedded_uri_password(authority_head)?;
 
     if rest.contains('?') {
         return Err(SshError::InvalidArgument(
@@ -128,9 +158,9 @@ pub fn parse_ssh_uri(input: &str) -> Result<ParsedSshUri, SshError> {
         .find('/')
         .and_then(|slash_idx| rest.split_at_checked(slash_idx))
         .ok_or_else(|| {
-            SshError::InvalidArgument(format!(
-                "ssh:// URI `{input}` requires an explicit absolute path starting with `/`"
-            ))
+            SshError::InvalidArgument(
+                "ssh:// URI requires an explicit absolute path starting with `/`".to_owned(),
+            )
         })?;
 
     if authority_encoded.is_empty() {
@@ -139,20 +169,7 @@ pub fn parse_ssh_uri(input: &str) -> Result<ParsedSshUri, SshError> {
         ));
     }
 
-    // Check for forbidden password in userinfo BEFORE percent-decoding so encoded session names stay distinct.
-    if let Some((userinfo, _)) = authority_encoded.rsplit_once('@') {
-        if userinfo.is_empty() {
-            return Err(SshError::InvalidArgument(
-                "ssh:// URI contains empty username before `@`".to_owned(),
-            ));
-        }
-        if userinfo.contains(':') {
-            return Err(SshError::RawSecretRejected(
-                "ssh:// forbids embedding passwords in URLs (R19); open a named session with opaque SecretHandleId instead"
-                    .to_owned(),
-            ));
-        }
-    }
+    reject_embedded_uri_password(authority_encoded)?;
 
     let decoded_authority = percent_decode(authority_encoded)?;
     validate_session_name(&decoded_authority)?;

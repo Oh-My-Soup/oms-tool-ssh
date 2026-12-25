@@ -27,6 +27,7 @@ impl ConfinedOpenSshTransport {
         &self,
         endpoint: &SshEndpoint,
         explicit_auth: Option<&AuthMethod>,
+        explicit_proxy_jump: Option<&[SshEndpoint]>,
         forward: &SshPortForward,
         policy: PortForwardPolicy,
     ) -> Result<(), SshError> {
@@ -38,9 +39,14 @@ impl ConfinedOpenSshTransport {
             Some(auth) => auth.clone(),
             None => self.resolve_endpoint_auth(endpoint)?,
         };
+        let proxy_jump = match explicit_proxy_jump {
+            Some(hops) => hops.to_vec(),
+            None => self.proxy_jump_for(endpoint),
+        };
 
         // Idempotent reuse ONLY if an active tunnel is already running for this exact
-        // (username, auth, forward) so sibling users/credentials never hijack each other's tunnels.
+        // (username, auth, proxy_jump, forward) so sibling users, credentials, or routes never
+        // hijack each other's tunnels.
         {
             let mut tunnels = self.lock_tunnels();
             if let Some(list) = tunnels.get_mut(&id) {
@@ -49,6 +55,7 @@ impl ConfinedOpenSshTransport {
                     if tunnel.forward != *forward
                         || tunnel.endpoint.username != endpoint.username
                         || tunnel.auth != auth
+                        || tunnel.proxy_jump != proxy_jump
                     {
                         return true;
                     }
@@ -76,7 +83,9 @@ impl ConfinedOpenSshTransport {
         // Mode A: Multiplexed ControlMaster `-O forward`.
         if let Some(manager) = &self.control_master {
             if manager.is_enabled() {
-                if let Some(master) = manager.master_for(endpoint, &auth) {
+                if let Some(master) =
+                    manager.master_for_with_proxy_jump(endpoint, &auth, &proxy_jump)
+                {
                     let forwards = [forward.clone()];
                     let options = OpenSshCommandOptions {
                         forwards: &forwards,
@@ -111,13 +120,14 @@ impl ConfinedOpenSshTransport {
                             forward.flag, forward.spec, outcome.exit_code
                         )));
                     }
-                    manager.record_forward(endpoint, &auth, forward);
+                    manager.record_forward_with_proxy_jump(endpoint, &auth, &proxy_jump, forward);
                     self.lock_tunnels()
                         .entry(id)
                         .or_default()
                         .push(ActiveTunnel {
                             endpoint: endpoint.clone(),
                             auth,
+                            proxy_jump,
                             forward: forward.clone(),
                             kind: TunnelKind::ControlMasterManaged {
                                 socket_path: master.socket_path,
@@ -133,7 +143,6 @@ impl ConfinedOpenSshTransport {
         let askpass_cfg = cred_guard
             .as_ref()
             .and_then(EphemeralCredentialGuard::askpass_config);
-        let proxy_jump = self.proxy_jump_for(endpoint);
         let forwards = [forward.clone()];
         let options = OpenSshCommandOptions {
             forwards: &forwards,
@@ -192,6 +201,7 @@ impl ConfinedOpenSshTransport {
             .push(ActiveTunnel {
                 endpoint: endpoint.clone(),
                 auth,
+                proxy_jump,
                 forward: forward.clone(),
                 kind: TunnelKind::DedicatedProcess {
                     child: Box::new(child),
@@ -255,7 +265,12 @@ impl ConfinedOpenSshTransport {
                     )));
                 }
                 if let Some(manager) = &self.control_master {
-                    manager.remove_forward(&tunnel.endpoint, &tunnel.auth, &tunnel.forward);
+                    manager.remove_forward_with_proxy_jump(
+                        &tunnel.endpoint,
+                        &tunnel.auth,
+                        &tunnel.proxy_jump,
+                        &tunnel.forward,
+                    );
                 }
                 Ok(())
             }

@@ -55,6 +55,22 @@ pub trait SshTransport: Send + Sync {
         compat: bool,
     ) -> Result<SshHostInfo, SshError>;
 
+    /// Establish/verify an SSH session using explicit per-session `ProxyJump` hops so concurrent
+    /// sessions targeting the same host over distinct routes never clobber shared transport state
+    /// or share a `ControlMaster` socket.
+    ///
+    /// Default implementation delegates to [`Self::open_connection`].
+    async fn open_connection_with_proxy_jump(
+        &self,
+        endpoint: &SshEndpoint,
+        auth: &AuthMethod,
+        proxy_jump: &[SshEndpoint],
+        compat: bool,
+    ) -> Result<SshHostInfo, SshError> {
+        let _ = proxy_jump;
+        self.open_connection(endpoint, auth, compat).await
+    }
+
     /// Start an authorized port-forward tunnel (`-L`, `-R`, or `-D`) on `endpoint`.
     async fn start_forward(
         &self,
@@ -93,6 +109,23 @@ pub trait SshTransport: Send + Sync {
             .await
     }
 
+    /// Start an authorized port-forward tunnel on `endpoint` with explicit [`AuthMethod`],
+    /// per-session `ProxyJump` hops, and [`PortForwardPolicy`].
+    ///
+    /// Default implementation delegates to [`Self::start_forward_with_auth`].
+    async fn start_forward_with_auth_and_proxy_jump(
+        &self,
+        endpoint: &SshEndpoint,
+        auth: &AuthMethod,
+        proxy_jump: &[SshEndpoint],
+        forward: &SshPortForward,
+        policy: PortForwardPolicy,
+    ) -> Result<(), SshError> {
+        let _ = proxy_jump;
+        self.start_forward_with_auth(endpoint, auth, forward, policy)
+            .await
+    }
+
     /// Stop an active port-forward tunnel on `endpoint`.
     async fn stop_forward(
         &self,
@@ -111,6 +144,20 @@ pub trait SshTransport: Send + Sync {
     ) -> Result<(), SshError> {
         let _ = auth;
         self.stop_forward(endpoint, forward).await
+    }
+
+    /// Stop an active port-forward tunnel bound to `(endpoint, auth, proxy_jump)`.
+    ///
+    /// Default implementation delegates to [`Self::stop_forward_with_auth`].
+    async fn stop_forward_with_auth_and_proxy_jump(
+        &self,
+        endpoint: &SshEndpoint,
+        auth: &AuthMethod,
+        proxy_jump: &[SshEndpoint],
+        forward: &SshPortForward,
+    ) -> Result<(), SshError> {
+        let _ = proxy_jump;
+        self.stop_forward_with_auth(endpoint, auth, forward).await
     }
 
     /// Execute a bounded remote command over an established SSH session.
@@ -186,6 +233,14 @@ pub trait SshTransport: Send + Sync {
         .await
     }
 
+    /// Returns `true` when this transport isolates port-forward tunnels per
+    /// `(host, port, username, auth, proxy_jump)` (such as [`crate::ConfinedOpenSshTransport`]),
+    /// and `false` when tunnels are shared host-wide per `(host, port)` (such as legacy
+    /// transports implementing only [`Self::start_forward`] and [`Self::stop_forward`]).
+    fn isolates_forwards_by_route(&self) -> bool {
+        false
+    }
+
     /// Tear down credential-scoped state (such as a `ControlMaster` socket) for `(endpoint, auth)`
     /// when a session disconnects while sibling sessions with different users/credentials remain
     /// open on the same host.
@@ -196,6 +251,20 @@ pub trait SshTransport: Send + Sync {
     ) -> Result<(), SshError> {
         let _ = (endpoint, auth);
         Ok(())
+    }
+
+    /// Tear down route- and credential-scoped state for `(endpoint, auth, proxy_jump)` when a
+    /// session disconnects while sibling sessions remain open on the same host.
+    ///
+    /// Default implementation delegates to [`Self::close_session_auth`].
+    async fn close_session_auth_with_proxy_jump(
+        &self,
+        endpoint: &SshEndpoint,
+        auth: &AuthMethod,
+        proxy_jump: &[SshEndpoint],
+    ) -> Result<(), SshError> {
+        let _ = proxy_jump;
+        self.close_session_auth(endpoint, auth).await
     }
 
     /// Tear down the SSH connection and all associated tunnels for the host of `endpoint`. Called

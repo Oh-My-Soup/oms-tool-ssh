@@ -133,9 +133,9 @@ impl TrampPath {
             return Self::from_parsed_uri(parsed, TrampPathSyntax::SshUri);
         }
 
-        Err(SshError::InvalidArgument(format!(
-            "not a valid `ssh://` URI or `/ssh:` TRAMP path: `{input}`"
-        )))
+        Err(SshError::InvalidArgument(
+            "not a valid `ssh://` URI or `/ssh:` TRAMP path".to_owned(),
+        ))
     }
 
     pub(crate) fn parse_tramp(input: &str) -> Result<Self, SshError> {

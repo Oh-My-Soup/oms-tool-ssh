@@ -594,6 +594,17 @@ impl SshTransport for MockSshTransport {
         Ok(info)
     }
 
+    async fn open_connection_with_proxy_jump(
+        &self,
+        endpoint: &SshEndpoint,
+        auth: &AuthMethod,
+        proxy_jump: &[SshEndpoint],
+        compat: bool,
+    ) -> Result<SshHostInfo, SshError> {
+        self.set_proxy_jump(endpoint, proxy_jump);
+        self.open_connection(endpoint, auth, compat).await
+    }
+
     async fn start_forward(
         &self,
         endpoint: &SshEndpoint,

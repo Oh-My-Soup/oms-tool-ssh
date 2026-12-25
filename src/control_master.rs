@@ -162,7 +162,7 @@ pub struct ControlMasterSnapshot {
     pub forward_count: usize,
 }
 
-/// Credential- and user-isolated map key for tracked `ControlMaster` entries.
+/// Credential-, user-, and `ProxyJump`-route-isolated map key for tracked `ControlMaster` entries.
 ///
 /// Stores only a SHA-256 digest of any opaque `SecretHandleId` (never raw handle text).
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -172,6 +172,7 @@ struct MasterKey {
     username: Option<String>,
     auth_kind: &'static str,
     auth_handle_digest: Option<[u8; 32]>,
+    proxy_jump: Vec<(String, u16, Option<String>)>,
 }
 
 #[derive(Default)]
@@ -269,6 +270,17 @@ impl ControlMasterManager {
         endpoint: &SshEndpoint,
         auth: &AuthMethod,
     ) -> Result<PathBuf, SshError> {
+        self.socket_path_for_with_proxy_jump(endpoint, auth, &[])
+    }
+
+    /// Compute the deterministic, credential- and `ProxyJump`-route-isolated socket path for
+    /// `(endpoint, auth, proxy_jump)`.
+    pub fn socket_path_for_with_proxy_jump(
+        &self,
+        endpoint: &SshEndpoint,
+        auth: &AuthMethod,
+        proxy_jump: &[SshEndpoint],
+    ) -> Result<PathBuf, SshError> {
         if !self.config.enabled {
             return Err(SshError::InvalidArgument(
                 "ControlMaster multiplexing is disabled on this platform or configuration"
@@ -299,6 +311,22 @@ impl ControlMasterManager {
                 hasher.update(handle.as_str().as_bytes());
             }
             None => hasher.update([0]),
+        }
+        hasher.update([0]);
+        hasher.update((proxy_jump.len() as u64).to_be_bytes());
+        for hop in proxy_jump {
+            hasher.update([1]);
+            hasher.update(hop.host.to_ascii_lowercase().as_bytes());
+            hasher.update([0]);
+            hasher.update(hop.port.to_be_bytes());
+            hasher.update([0]);
+            match &hop.username {
+                Some(user) => {
+                    hasher.update([1]);
+                    hasher.update(user.as_bytes());
+                }
+                None => hasher.update([0]),
+            }
         }
         let digest = hasher.finalize();
         let short_hex = hex::encode(digest.get(..8).unwrap_or_default());
@@ -332,27 +360,30 @@ impl ControlMasterManager {
         auth: &AuthMethod,
         now: Instant,
     ) -> Result<ControlMasterEntry, SshError> {
-        self.reserve_or_refresh_master_at(endpoint, auth, now)
+        self.reserve_or_refresh_master_at(endpoint, auth, &[], now)
             .map(|(entry, _)| entry)
     }
 
-    /// Reserve capacity for or refresh `(endpoint, auth)`, returning `(entry, newly_inserted)`.
-    pub(crate) fn reserve_or_refresh_master(
+    /// Reserve capacity for or refresh `(endpoint, auth, proxy_jump)`, returning
+    /// `(entry, newly_inserted)`.
+    pub(crate) fn reserve_or_refresh_master_with_proxy_jump(
         &self,
         endpoint: &SshEndpoint,
         auth: &AuthMethod,
+        proxy_jump: &[SshEndpoint],
     ) -> Result<(ControlMasterEntry, bool), SshError> {
-        self.reserve_or_refresh_master_at(endpoint, auth, Instant::now())
+        self.reserve_or_refresh_master_at(endpoint, auth, proxy_jump, Instant::now())
     }
 
     fn reserve_or_refresh_master_at(
         &self,
         endpoint: &SshEndpoint,
         auth: &AuthMethod,
+        proxy_jump: &[SshEndpoint],
         now: Instant,
     ) -> Result<(ControlMasterEntry, bool), SshError> {
-        let socket_path = self.socket_path_for(endpoint, auth)?;
-        let key = master_key(endpoint, auth);
+        let socket_path = self.socket_path_for_with_proxy_jump(endpoint, auth, proxy_jump)?;
+        let key = master_key(endpoint, auth, proxy_jump);
         let mut state = self.lock_state();
 
         // Opportunistically reclaim expired entries before enforcing `max_masters`.
@@ -390,7 +421,17 @@ impl ControlMasterManager {
         endpoint: &SshEndpoint,
         auth: &AuthMethod,
     ) -> Option<ControlMasterEntry> {
-        self.master_for_at(endpoint, auth, Instant::now())
+        self.master_for_at_with_proxy_jump(endpoint, auth, &[], Instant::now())
+    }
+
+    /// Look up the active (non-expired) `ControlMaster` entry for `(endpoint, auth, proxy_jump)`.
+    pub fn master_for_with_proxy_jump(
+        &self,
+        endpoint: &SshEndpoint,
+        auth: &AuthMethod,
+        proxy_jump: &[SshEndpoint],
+    ) -> Option<ControlMasterEntry> {
+        self.master_for_at_with_proxy_jump(endpoint, auth, proxy_jump, Instant::now())
     }
 
     /// Like [`Self::master_for`] using an explicit `now` timestamp.
@@ -400,7 +441,18 @@ impl ControlMasterManager {
         auth: &AuthMethod,
         now: Instant,
     ) -> Option<ControlMasterEntry> {
-        let key = master_key(endpoint, auth);
+        self.master_for_at_with_proxy_jump(endpoint, auth, &[], now)
+    }
+
+    /// Like [`Self::master_for_with_proxy_jump`] using an explicit `now` timestamp.
+    pub fn master_for_at_with_proxy_jump(
+        &self,
+        endpoint: &SshEndpoint,
+        auth: &AuthMethod,
+        proxy_jump: &[SshEndpoint],
+        now: Instant,
+    ) -> Option<ControlMasterEntry> {
+        let key = master_key(endpoint, auth, proxy_jump);
         let mut state = self.lock_state();
         let expired = state
             .masters
@@ -424,7 +476,18 @@ impl ControlMasterManager {
         auth: &AuthMethod,
         forward: &SshPortForward,
     ) {
-        let key = master_key(endpoint, auth);
+        self.record_forward_with_proxy_jump(endpoint, auth, &[], forward);
+    }
+
+    /// Record a port forward hosted by the active `ControlMaster` for `(endpoint, auth, proxy_jump)`.
+    pub fn record_forward_with_proxy_jump(
+        &self,
+        endpoint: &SshEndpoint,
+        auth: &AuthMethod,
+        proxy_jump: &[SshEndpoint],
+        forward: &SshPortForward,
+    ) {
+        let key = master_key(endpoint, auth, proxy_jump);
         let mut state = self.lock_state();
         if let Some(entry) = state.masters.get_mut(&key) {
             entry.last_used_at = Instant::now();
@@ -441,7 +504,18 @@ impl ControlMasterManager {
         auth: &AuthMethod,
         forward: &SshPortForward,
     ) {
-        let key = master_key(endpoint, auth);
+        self.remove_forward_with_proxy_jump(endpoint, auth, &[], forward);
+    }
+
+    /// Remove a port forward record from the active `ControlMaster` for `(endpoint, auth, proxy_jump)`.
+    pub fn remove_forward_with_proxy_jump(
+        &self,
+        endpoint: &SshEndpoint,
+        auth: &AuthMethod,
+        proxy_jump: &[SshEndpoint],
+        forward: &SshPortForward,
+    ) {
+        let key = master_key(endpoint, auth, proxy_jump);
         let mut state = self.lock_state();
         if let Some(entry) = state.masters.get_mut(&key) {
             entry.active_forwards.retain(|active| active != forward);
@@ -455,9 +529,75 @@ impl ControlMasterManager {
         endpoint: &SshEndpoint,
         auth: &AuthMethod,
     ) -> Option<ControlMasterEntry> {
-        let key = master_key(endpoint, auth);
+        self.remove_master_with_proxy_jump(endpoint, auth, &[])
+    }
+
+    /// Deterministically remove the `ControlMaster` entry for `(endpoint, auth, proxy_jump)` and
+    /// unlink its socket.
+    pub fn remove_master_with_proxy_jump(
+        &self,
+        endpoint: &SshEndpoint,
+        auth: &AuthMethod,
+        proxy_jump: &[SshEndpoint],
+    ) -> Option<ControlMasterEntry> {
+        let key = master_key(endpoint, auth, proxy_jump);
         let removed = self.lock_state().masters.remove(&key);
         if let Some(entry) = &removed {
+            remove_socket_file(&entry.socket_path);
+        }
+        removed
+    }
+
+    /// Return all tracked `ControlMaster` entries matching `(endpoint, auth)` across any
+    /// `ProxyJump` route (for non-route-scoped teardown).
+    pub(crate) fn masters_for_endpoint_auth(
+        &self,
+        endpoint: &SshEndpoint,
+        auth: &AuthMethod,
+    ) -> Vec<ControlMasterEntry> {
+        let base = master_key(endpoint, auth, &[]);
+        self.lock_state()
+            .masters
+            .iter()
+            .filter(|(key, _)| {
+                key.host == base.host
+                    && key.port == base.port
+                    && key.username == base.username
+                    && key.auth_kind == base.auth_kind
+                    && key.auth_handle_digest == base.auth_handle_digest
+            })
+            .map(|(_, entry)| entry.clone())
+            .collect()
+    }
+
+    /// Deterministically remove and unlink every `ControlMaster` matching `(endpoint, auth)`.
+    pub(crate) fn remove_masters_for_endpoint_auth(
+        &self,
+        endpoint: &SshEndpoint,
+        auth: &AuthMethod,
+    ) -> Vec<ControlMasterEntry> {
+        let base = master_key(endpoint, auth, &[]);
+        let mut state = self.lock_state();
+        let keys: Vec<MasterKey> = state
+            .masters
+            .keys()
+            .filter(|key| {
+                key.host == base.host
+                    && key.port == base.port
+                    && key.username == base.username
+                    && key.auth_kind == base.auth_kind
+                    && key.auth_handle_digest == base.auth_handle_digest
+            })
+            .cloned()
+            .collect();
+        let mut removed = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(entry) = state.masters.remove(&key) {
+                removed.push(entry);
+            }
+        }
+        drop(state);
+        for entry in &removed {
             remove_socket_file(&entry.socket_path);
         }
         removed
@@ -545,7 +685,7 @@ impl Drop for ControlMasterManager {
     }
 }
 
-fn master_key(endpoint: &SshEndpoint, auth: &AuthMethod) -> MasterKey {
+fn master_key(endpoint: &SshEndpoint, auth: &AuthMethod, proxy_jump: &[SshEndpoint]) -> MasterKey {
     let auth_handle_digest = auth
         .secret_handle()
         .map(|handle| Sha256::digest(handle.as_str().as_bytes()).into());
@@ -555,6 +695,16 @@ fn master_key(endpoint: &SshEndpoint, auth: &AuthMethod) -> MasterKey {
         username: endpoint.username.clone(),
         auth_kind: auth.public_kind(),
         auth_handle_digest,
+        proxy_jump: proxy_jump
+            .iter()
+            .map(|hop| {
+                (
+                    hop.host.to_ascii_lowercase(),
+                    hop.port,
+                    hop.username.clone(),
+                )
+            })
+            .collect(),
     }
 }
 
@@ -794,102 +944,4 @@ fn generate_manager_salt() -> [u8; 16] {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ephemeral_base_dir_falls_back_to_short_tmp_when_macos_temp_dir_exceeds_sun_path() {
-        let macos_temp = Path::new("/var/folders/ab/0123456789abcdefghijklmnopqrst/T/");
-        assert_eq!(
-            select_ephemeral_base_dir(macos_temp, true),
-            PathBuf::from("/tmp")
-        );
-        let chosen_probe = select_ephemeral_base_dir(macos_temp, true)
-            .join(format!("{EPHEMERAL_DIR_PREFIX}123456"))
-            .join(format!("m-{}.sock", "0".repeat(16)));
-        assert!(
-            control_path_fits_sun_path(&chosen_probe, true),
-            "chosen fallback `{}` must fit macOS 104-byte sun_path budget",
-            chosen_probe.display()
-        );
-
-        // Short temp directories keep using the configured temp_dir; deep Linux TMPDIR falls back.
-        let short_temp = Path::new("/tmp");
-        assert_eq!(select_ephemeral_base_dir(short_temp, true), short_temp);
-        assert_eq!(select_ephemeral_base_dir(short_temp, false), short_temp);
-        let private_tmp = Path::new("/private/tmp");
-        assert_eq!(select_ephemeral_base_dir(private_tmp, true), private_tmp);
-        let deep_linux_tmp = PathBuf::from(format!("/{}", "x".repeat(65)));
-        assert_eq!(
-            select_ephemeral_base_dir(&deep_linux_tmp, false),
-            PathBuf::from("/tmp")
-        );
-    }
-
-    #[test]
-    fn control_path_sun_path_budget_respects_macos_and_linux_limits() {
-        let fits_both = Path::new("/tmp/oms-cm/m-0123456789abcdef.sock");
-        assert!(control_path_fits_sun_path(fits_both, true));
-        assert!(control_path_fits_sun_path(fits_both, false));
-
-        // 88 + 17 = 105: exceeds macOS 104, fits Linux 108.
-        let macos_overflow = PathBuf::from(format!("/{}.sock", "a".repeat(82)));
-        assert_eq!(macos_overflow.as_os_str().len(), 88);
-        assert!(!control_path_fits_sun_path(&macos_overflow, true));
-        assert!(control_path_fits_sun_path(&macos_overflow, false));
-
-        // 91 + 17 = 108: fails both (< limit is required by OpenSSH).
-        let linux_overflow = PathBuf::from(format!("/{}.sock", "a".repeat(85)));
-        assert_eq!(linux_overflow.as_os_str().len(), 91);
-        assert!(!control_path_fits_sun_path(&linux_overflow, false));
-    }
-
-    #[test]
-    fn control_master_config_clamps_ttl_and_capacity_bounds() {
-        let cfg = ControlMasterConfig::new("/tmp/cm")
-            .with_persist_secs(1)
-            .with_max_masters(0);
-        assert_eq!(cfg.persist_secs, MIN_CONTROL_PERSIST_SECS);
-        assert_eq!(cfg.max_masters, 1);
-
-        let big = ControlMasterConfig::new("/tmp/cm")
-            .with_persist_secs(999_999)
-            .with_max_masters(9_999);
-        assert_eq!(big.persist_secs, MAX_CONTROL_PERSIST_SECS);
-        assert_eq!(big.max_masters, MAX_CONTROL_MASTERS_CAP);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn private_socket_dir_verification_rejects_foreign_owner_even_when_chmod_succeeds() {
-        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let dir = tmp.path().join("cm-sock");
-        fs::create_dir(&dir).unwrap();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-
-        // Real path hardens an owner-owned 0755 directory to 0700 and passes check_private.
-        ensure_private_socket_dir(&dir).expect("owner-owned directory must pass");
-        assert_eq!(fs::symlink_metadata(&dir).unwrap().mode() & 0o777, 0o700);
-
-        // Simulate running as root where chmod(0o700) succeeds on a foreign-owned directory,
-        // while `check_private` detects the foreign owner and rejects it fail-closed.
-        let err = ensure_private_socket_dir_with(
-            &dir,
-            |path| fs::set_permissions(path, fs::Permissions::from_mode(0o700)),
-            |_path| {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "it belongs to user 1000, not to user 0",
-                ))
-            },
-        )
-        .expect_err("foreign-owned socket dir must fail closed after chmod");
-        assert!(matches!(err, SshError::CapabilityDenied(_)), "{err:?}");
-        assert!(
-            err.to_string().contains("owner-private check"),
-            "unexpected error: {err}"
-        );
-    }
-}
+mod tests;

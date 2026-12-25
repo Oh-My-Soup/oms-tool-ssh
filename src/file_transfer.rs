@@ -1,6 +1,6 @@
 //! Content-addressed (`SHA-256`) remote file transfer API (`stat`, `read_cas`, `read_for_edit`,
 //! `write`, `cas_edit`, `list_dir`) over `ssh://` and single-hop TRAMP (`/ssh:host:/path`)
-//! locations for Wave 2C `oms-tool-files` & `oms-tool-edit` integration (R19, CS-34, CS-37).
+//! locations for remote `oms-tool-files` & `oms-tool-edit` integration (R19, CS-34, CS-37).
 
 use std::{
     collections::{BTreeMap, hash_map::RandomState},
@@ -819,7 +819,7 @@ fn map_remote_path_exit_status(
             "remote path `{abs_path}` does not exist"
         ))),
         Some(EXIT_SYMLINK) => {
-            let target = outcome.stdout.trim();
+            let target = oms_sdk::sanitize_terminal_text(outcome.stdout.trim());
             let suffix = if target.is_empty() {
                 String::new()
             } else {
