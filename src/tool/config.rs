@@ -41,7 +41,8 @@ pub struct SshToolConfig {
     /// File that is read on each check and replaces `known_hosts`, so that a host the user adds
     /// works without a restart. A missing file has no entries.
     pub known_hosts_file: Option<PathBuf>,
-    /// The only hosts that may be contacted, whatever is granted. `None` leaves it to the grants.
+    /// The only hosts that may be contacted, whatever is granted. Remote forwards (`-R`) are refused
+    /// then. `None` leaves it to the grants.
     pub allowed_hosts: Option<Vec<String>>,
     /// Optional parsed `~/.ssh/config` host alias definitions.
     pub ssh_config: Option<Arc<SshConfigFile>>,
@@ -207,7 +208,8 @@ impl SshToolConfig {
         self.with_user_ssh_config_if_present(home_dir.as_ref().join(".ssh").join("config"))
     }
 
-    /// Contact only these hosts, each written as `host` (port 22) or `host:port`.
+    /// Contact only these hosts, each written as `host` (port 22) or `host:port`. Remote forwards
+    /// (`-R`) are then refused too.
     pub fn with_only_hosts(mut self, hosts: Vec<String>) -> Self {
         self.allowed_hosts = Some(hosts);
         self

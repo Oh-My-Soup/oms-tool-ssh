@@ -35,7 +35,7 @@ impl SshTool {
                 )
             })?;
         let target_name = validate_session_name(target_raw)?;
-        let requested = collect_requested_forwards(input)?;
+        let requested = self.requested_forwards(input)?;
         if requested.is_empty() {
             return Err(SshError::InvalidArgument(
                 "forward requires `forward` (e.g. `8080:127.0.0.1:80` or `D:1080`) or `local_port`/`remote_port`"
@@ -64,7 +64,9 @@ impl SshTool {
         }
 
         // Re-verify host-key pinning fail-closed before opening new tunnels.
-        let _ = self.verify_endpoint_host_key(&endpoint).await?;
+        let _ = self
+            .verify_endpoint_host_key(&endpoint, &proxy_jump)
+            .await?;
 
         let route = TransportRoute {
             endpoint: &endpoint,

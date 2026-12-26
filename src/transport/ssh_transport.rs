@@ -41,6 +41,23 @@ pub trait SshTransport: Send + Sync {
         Ok(vec![self.fetch_host_key(endpoint).await?])
     }
 
+    /// Host keys of a server that is reached through `proxy_jump`. `None` if they cannot be known
+    /// before the login. A transport may return that only if it compares the key with
+    /// `known_hosts` itself on every connection.
+    async fn fetch_host_keys_with_proxy_jump(
+        &self,
+        endpoint: &SshEndpoint,
+        proxy_jump: &[SshEndpoint],
+    ) -> Result<Option<Vec<PresentedHostKey>>, SshError> {
+        let _ = proxy_jump;
+        self.fetch_host_keys(endpoint).await.map(Some)
+    }
+
+    /// Whether the transport can turn key and password handles into credentials.
+    fn resolves_secret_handles(&self) -> bool {
+        true
+    }
+
     /// Bind validated `ProxyJump` bastion hops for connections targeting `endpoint` (an empty
     /// slice clears any previously bound endpoint-specific hops).
     fn set_proxy_jump(&self, endpoint: &SshEndpoint, hops: &[SshEndpoint]) {

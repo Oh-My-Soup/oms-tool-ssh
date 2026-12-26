@@ -94,6 +94,24 @@ impl SshTransport for ConfinedOpenSshTransport {
         Ok(keys)
     }
 
+    async fn fetch_host_keys_with_proxy_jump(
+        &self,
+        endpoint: &SshEndpoint,
+        proxy_jump: &[SshEndpoint],
+    ) -> Result<Option<Vec<PresentedHostKey>>, SshError> {
+        if proxy_jump.is_empty() {
+            return self.fetch_host_keys(endpoint).await.map(Some);
+        }
+        // `ssh-keyscan` cannot use a jump host, and the server may be reachable only through it.
+        // `ssh` runs with `StrictHostKeyChecking=yes` and refuses a key that is not pinned.
+        let registered = self.lock_host_keys().get(&host_id(endpoint)).cloned();
+        Ok(registered.map(|key| vec![key]))
+    }
+
+    fn resolves_secret_handles(&self) -> bool {
+        self.credential_broker.is_some()
+    }
+
     fn set_proxy_jump(&self, endpoint: &SshEndpoint, hops: &[SshEndpoint]) {
         let key = endpoint_key(endpoint);
         if hops.is_empty() {

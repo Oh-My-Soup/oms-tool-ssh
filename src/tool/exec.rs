@@ -55,7 +55,9 @@ impl SshTool {
         }
 
         // 2. Mandatory host-key re-verification before exec (MITM fail-closed!).
-        let verified_fp = self.verify_endpoint_host_key(&endpoint).await?;
+        let verified_fp = self
+            .verify_endpoint_host_key(&endpoint, &proxy_jump)
+            .await?;
 
         let timeout_ms = match input.timeout_ms {
             None => self.config.default_exec_timeout_ms,

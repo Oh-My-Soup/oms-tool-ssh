@@ -156,7 +156,9 @@ impl SshTool {
         }
 
         // 3. Mandatory `known_hosts` SHA-256 fingerprint verification (MITM fail-closed!).
-        let verified_fingerprint = self.verify_endpoint_host_key(&endpoint).await?;
+        let verified_fingerprint = self
+            .verify_endpoint_host_key(&endpoint, &proxy_jump)
+            .await?;
 
         // 4. Open connection with explicit per-session ProxyJump hops so sibling sessions targeting
         //    the same host never clobber each other's jump route or share a ControlMaster socket.
@@ -327,15 +329,11 @@ impl SshTool {
                     port: resolved.port.unwrap_or(DEFAULT_SSH_PORT),
                     explicit_port: resolved.port.is_some(),
                 };
-                let auth_str = if resolved.identity_key_handle.is_some() {
-                    "key"
-                } else {
-                    "agent"
-                };
+                let auth = self.config_auth(resolved.identity_key_handle);
                 sessions.push(SshSessionInfo {
                     name: alias,
                     address: ep.format_address(),
-                    auth: auth_str.to_owned(),
+                    auth: auth.public_kind().to_owned(),
                     host_info: None,
                     ad_hoc: false,
                     forwards: resolved.forwards,

@@ -19,8 +19,8 @@ use std::{
 use async_trait::async_trait;
 use oms_contracts::{
     ApprovalSeverity, CapabilitySpec, ConflictFootprint, MountMode, NetworkProtocol,
-    RedirectPolicy, ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor,
-    ToolInvocation, ToolOutput,
+    RedirectPolicy, ResourceHandleId, SchedulingClass, SecretHandleId, SpeculationClass,
+    ToolDescriptor, ToolInvocation, ToolOutput,
 };
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 
@@ -41,9 +41,9 @@ use crate::{
     error::SshError,
     known_hosts::KnownHostsStore,
     security::{
-        SshPortForward, parse_ssh_destination, validate_no_control_chars, validate_session_name,
-        validate_ssh_host, validate_ssh_user, verify_network_connect_capability,
-        verify_secret_use_capability,
+        SshForwardType, SshPortForward, parse_ssh_destination, validate_no_control_chars,
+        validate_session_name, validate_ssh_host, validate_ssh_user,
+        verify_network_connect_capability, verify_secret_use_capability,
     },
     uri::resolve_ssh_uri,
 };
@@ -123,9 +123,16 @@ impl SshTool {
         KnownHostsStore::parse_user_known_hosts(&content).map(Arc::new)
     }
 
+    /// The fingerprint of the pinned key, or `None` if the transport checks the key itself on
+    /// connecting.
+    ///
     /// One pinned key is enough, but a revoked key refuses the host. A host that is not in
     /// `known_hosts` is refused without contacting it.
-    async fn verify_endpoint_host_key(&self, endpoint: &SshEndpoint) -> Result<String, SshError> {
+    async fn verify_endpoint_host_key(
+        &self,
+        endpoint: &SshEndpoint,
+        proxy_jump: &[SshEndpoint],
+    ) -> Result<Option<String>, SshError> {
         let known_hosts = self.current_known_hosts()?;
         let mut fingerprint = None;
         let mut refusal = SshError::UnknownHostKey {
@@ -135,7 +142,15 @@ impl SshTool {
         if !known_hosts.names_host(&endpoint.host, endpoint.port) {
             return Err(refusal);
         }
-        for presented in self.config.transport.fetch_host_keys(endpoint).await? {
+        let Some(presented_keys) = self
+            .config
+            .transport
+            .fetch_host_keys_with_proxy_jump(endpoint, proxy_jump)
+            .await?
+        else {
+            return Ok(None);
+        };
+        for presented in presented_keys {
             match known_hosts.verify_host_key(&endpoint.host, endpoint.port, &presented) {
                 Ok(verified) => {
                     fingerprint.get_or_insert(verified.sha256_fingerprint);
@@ -144,7 +159,35 @@ impl SshTool {
                 Err(error) => refusal = error,
             }
         }
-        fingerprint.ok_or(refusal)
+        fingerprint.map(Some).ok_or(refusal)
+    }
+
+    /// Login for a host whose `ssh_config` entry names this `IdentityFile`. Without a credential
+    /// broker the file cannot be used, but the agent or a default key may hold a login.
+    fn config_auth(&self, identity_key_handle: Option<SecretHandleId>) -> AuthMethod {
+        identity_key_handle
+            .filter(|_| self.config.transport.resolves_secret_handles())
+            .map_or(AuthMethod::Agent, AuthMethod::KeyHandle)
+    }
+
+    /// Forwards that the call asks for. If the hosts are limited, `-R` is refused: the server could
+    /// reach this machine and its network through it, and nobody is asked.
+    fn requested_forwards(&self, input: &SshToolInput) -> Result<Vec<SshPortForward>, SshError> {
+        let forwards = collect_requested_forwards(input)?;
+        let refused = forwards
+            .iter()
+            .find(|forward| !self.is_forward_allowed(forward));
+        match refused {
+            Some(forward) => Err(SshError::CapabilityDenied(format!(
+                "port forward `{} {}` would let the server reach this machine, and nobody is asked about this call",
+                forward.flag, forward.spec
+            ))),
+            None => Ok(forwards),
+        }
+    }
+
+    fn is_forward_allowed(&self, forward: &SshPortForward) -> bool {
+        self.config.allowed_hosts.is_none() || forward.forward_type != SshForwardType::Remote
     }
 
     fn check_host_allowed(&self, endpoint: &SshEndpoint) -> Result<(), SshError> {
@@ -268,15 +311,14 @@ impl SshTool {
             AuthMethod::KeyHandle(validate_opaque_secret_handle(kh, "key_handle")?)
         } else if let Some(ph) = &input.password_handle {
             AuthMethod::PasswordHandle(validate_opaque_secret_handle(ph, "password_handle")?)
-        } else if let Some(cfg_kh) = cfg_resolved.identity_key_handle {
-            AuthMethod::KeyHandle(cfg_kh)
         } else {
-            AuthMethod::Agent
+            self.config_auth(cfg_resolved.identity_key_handle)
         };
 
-        let mut forwards = collect_requested_forwards(input)?;
+        let mut forwards = self.requested_forwards(input)?;
         for cf in cfg_resolved.forwards {
-            if !forwards.contains(&cf) {
+            // A refused forward of the config file is left out, so that the host stays usable.
+            if self.is_forward_allowed(&cf) && !forwards.contains(&cf) {
                 forwards.push(cf);
             }
         }
@@ -329,7 +371,7 @@ impl SshTool {
         };
         let (endpoint, auth, proxy_jump) = self.open_session_with_proxy_jump(&session_name)?;
         let forwards = if input.op == SshOp::Forward {
-            collect_requested_forwards(input)?
+            self.requested_forwards(input)?
         } else {
             Vec::new()
         };
@@ -482,7 +524,7 @@ impl Tool for SshTool {
             capabilities.push(tcp_connect_capability(jump_hop.network_origin()));
         }
         for forward in &target.forwards {
-            if let Some((host, port)) = forward.remote_target() {
+            if let Some((host, port)) = forward.contacted_target() {
                 capabilities.push(tcp_connect_capability(format!("tcp://{host}:{port}")));
             }
         }

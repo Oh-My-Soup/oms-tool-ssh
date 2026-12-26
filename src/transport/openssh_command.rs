@@ -189,6 +189,15 @@ impl OpenSshCommandBuilder {
             }
         }
 
+        // `ssh` starts another `ssh` for the jump host. That one inherits the environment with the
+        // askpass helper, but not the `-o` options, so it could send the password to the jump host.
+        if matches!(auth, AuthMethod::PasswordHandle(_)) && !options.proxy_jump.is_empty() {
+            return Err(SshError::CapabilityDenied(
+                "password login through `ProxyJump` is refused, because the jump host could receive the password; use a key or the SSH agent"
+                    .to_owned(),
+            ));
+        }
+
         let known_hosts = known_hosts_value(&self.known_hosts_file)?;
         let proxy_jump_opt = format_proxy_jump_option(options.proxy_jump)?;
 
@@ -481,6 +490,32 @@ mod tests {
         } else {
             assert!(with_backslash.is_err());
         }
+    }
+
+    #[test]
+    fn a_password_is_never_used_together_with_a_jump_host() {
+        let endpoint = |host: &str| SshEndpoint {
+            host: host.to_owned(),
+            username: None,
+            port: 22,
+            explicit_port: false,
+        };
+        let hops = [endpoint("bastion.example.com")];
+        let auth = AuthMethod::PasswordHandle(
+            oms_contracts::SecretHandleId::new("login").expect("valid handle"),
+        );
+        let build = |proxy_jump| {
+            OpenSshCommandBuilder::new("/usr/bin/ssh", "/tmp/known_hosts").build_with_options(
+                &endpoint("target.example.com"),
+                &auth,
+                &OpenSshCommandOptions {
+                    proxy_jump,
+                    ..OpenSshCommandOptions::default()
+                },
+            )
+        };
+        assert!(build(&[]).is_ok());
+        assert!(matches!(build(&hops), Err(SshError::CapabilityDenied(_))));
     }
 
     #[test]

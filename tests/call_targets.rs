@@ -11,14 +11,23 @@ use oms_sdk::{
     CancelSignal, DenyAllHostCapProxy, ProgressReporter, SdkError, Tool, ToolExecutionContext,
 };
 use oms_tool_ssh::{
-    KnownHostsStore, MockSshTransport, PresentedHostKey, SSH_TOOL_ID, SshExecOutcome, SshHostInfo,
-    SshTool, SshToolConfig,
+    ConfigTrustLevel, ConfinedOpenSshTransport, KnownHostsStore, MockSshTransport,
+    OpenSshCommandBuilder, OpenSshExecutionMode, PresentedHostKey, SSH_TOOL_ID, SshConfigFile,
+    SshEndpoint, SshError, SshExecOutcome, SshHostInfo, SshTool, SshToolConfig, SshTransport,
 };
 use serde_json::{Value, json};
 
 /// Run a call the way the runtime does: with exactly the capabilities it asks for.
 async fn call(tool: &SshTool, args: Value) -> Result<ToolOutput, SdkError> {
     let granted_capabilities = tool.invocation_capabilities(&args)?;
+    execute(tool, args, granted_capabilities).await
+}
+
+async fn execute(
+    tool: &SshTool,
+    args: Value,
+    granted_capabilities: Vec<CapabilitySpec>,
+) -> Result<ToolOutput, SdkError> {
     tool.execute(
         ToolInvocation {
             logical_call_id: LogicalCallId::new(1),
@@ -80,6 +89,14 @@ async fn a_call_asks_for_exactly_the_host_it_contacts() {
             &json!({ "op": "connect", "host": "c.example:2222", "forward": "8080:db.example:5432" })
         ),
         ["tcp://c.example:2222", "tcp://db.example:5432"]
+    );
+    // The server reaches the target of `-R` through this machine, so also a local one is named.
+    assert_eq!(
+        origins(
+            &tool,
+            &json!({ "op": "connect", "host": "a.example", "forward": "R:9000:localhost:5432" })
+        ),
+        ["tcp://a.example:22", "tcp://localhost:5432"]
     );
     assert_eq!(
         tool.invocation_capabilities(&json!({ "op": "list" }))
@@ -227,6 +244,89 @@ async fn only_listed_hosts_are_contacted_when_the_hosts_are_limited() {
 }
 
 #[tokio::test]
+async fn remote_forwards_are_refused_when_the_hosts_are_limited() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (tool, mock) = mock_tool(tmp.path());
+    let config = SshConfigFile::parse(
+        "Host web\n  HostName a.example\n  LocalForward 8080 localhost:80\n  RemoteForward 9001 localhost:5432\n",
+        ConfigTrustLevel::TrustedUser,
+    )
+    .expect("ssh_config");
+    let limited = SshTool::new(
+        tool.config()
+            .clone()
+            .with_ssh_config(config)
+            .with_only_hosts(vec!["a.example".to_owned()]),
+    );
+    call(
+        &limited,
+        json!({ "op": "connect", "host": "web", "name": "web" }),
+    )
+    .await
+    .expect("a listed host");
+
+    let all_grants = [
+        limited
+            .invocation_capabilities(&json!({ "op": "exec", "name": "web", "command": "id" }))
+            .expect("capabilities"),
+        tool.invocation_capabilities(
+            &json!({ "op": "connect", "host": "a.example", "forward": "R:9000:192.168.1.10:5432" }),
+        )
+        .expect("nothing is refused if the user is asked"),
+    ]
+    .concat();
+    for args in [
+        json!({ "op": "forward", "name": "web", "forward": "R:9000:192.168.1.10:5432" }),
+        json!({ "op": "connect", "host": "a.example", "forward": "R:9000:localhost:5432" }),
+    ] {
+        let unseen = limited
+            .invocation_capabilities(&args)
+            .expect_err("a remote forward");
+        assert!(matches!(&unseen, SdkError::CapabilityDenied(_)), "{unseen}");
+        let granted = execute(&limited, args, all_grants.clone())
+            .await
+            .expect_err("a grant does not help");
+        assert!(
+            matches!(&granted, SdkError::CapabilityDenied(_)),
+            "{granted}"
+        );
+    }
+
+    let open: Vec<String> = mock
+        .active_forwards("a.example", 22)
+        .into_iter()
+        .map(|forward| forward.flag)
+        .collect();
+    assert_eq!(open, ["-L"], "only the local forward of the config file");
+}
+
+#[tokio::test]
+async fn a_host_behind_a_jump_host_is_not_scanned_directly() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let transport = ConfinedOpenSshTransport::new(
+        OpenSshCommandBuilder::new(tmp.path().join("ssh"), tmp.path().join("known_hosts")),
+        tmp.path(),
+        OpenSshExecutionMode::CleanEnvProcess,
+    )
+    .with_keyscan_program(tmp.path().join("no-such-keyscan"));
+    let endpoint = |host: &str| SshEndpoint {
+        host: host.to_owned(),
+        username: None,
+        port: 22,
+        explicit_port: false,
+    };
+    let inner = endpoint("inner.example");
+
+    let direct = transport.fetch_host_keys_with_proxy_jump(&inner, &[]).await;
+    assert!(matches!(direct, Err(SshError::Transport(_))), "{direct:?}");
+    let through_jump_host = transport
+        .fetch_host_keys_with_proxy_jump(&inner, &[endpoint("bastion.example")])
+        .await
+        .expect("no scan");
+    assert_eq!(through_jump_host, None);
+}
+
+#[tokio::test]
 async fn a_command_that_may_still_run_is_not_reported_as_failed() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let (tool, mock) = mock_tool(tmp.path());
@@ -284,9 +384,80 @@ fn a_hashed_name_matches_only_its_host_and_port() {
 mod with_stand_ins {
     use std::{fs, process::Command, time::Duration};
 
-    use oms_tool_ssh::{ConfinedOpenSshTransport, OpenSshCommandBuilder, OpenSshExecutionMode};
-
     use super::*;
+
+    #[tokio::test]
+    async fn identity_files_and_jump_hosts_of_the_config_file_do_not_stop_a_login() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let known_hosts = tmp.path().join("known_hosts");
+        let key = PresentedHostKey::ed25519_from_raw_32([7; 32]);
+        fs::write(
+            &known_hosts,
+            format!(
+                "{}\n{}\n",
+                key.to_known_hosts_line("h.example", 22),
+                key.to_known_hosts_line("inner.example", 22)
+            ),
+        )
+        .expect("write");
+        let keyscan = tmp.path().join("keyscan");
+        write_program(
+            &keyscan,
+            &format!(
+                "case \"$*\" in *inner.example*) exit 1;; esac\necho '{}'",
+                key.to_known_hosts_line("h.example", 22)
+            ),
+        );
+        let client = tmp.path().join("client");
+        write_program(
+            &client,
+            "[ \"$SSH_AUTH_SOCK\" = /agent.sock ] || exit 255\necho Linux",
+        );
+        let ssh_config = SshConfigFile::parse(
+            "Host inner.example\n  ProxyJump h.example\nHost *\n  IdentityFile ~/.ssh/id_ed25519\n",
+            ConfigTrustLevel::TrustedUser,
+        )
+        .expect("ssh_config");
+        let mut config = SshToolConfig::new(tmp.path())
+            .with_ssh_config(ssh_config)
+            .with_transport(Arc::new(
+                ConfinedOpenSshTransport::new(
+                    OpenSshCommandBuilder::new(&client, &known_hosts)
+                        .with_agent_sock("/agent.sock"),
+                    tmp.path(),
+                    OpenSshExecutionMode::CleanEnvProcess,
+                )
+                .with_keyscan_program(&keyscan),
+            ));
+        config.known_hosts_file = Some(known_hosts);
+        let tool = SshTool::new(config);
+
+        for host in ["h.example", "inner.example"] {
+            let connected = call(
+                &tool,
+                json!({ "op": "connect", "host": host, "name": host }),
+            )
+            .await
+            .expect("the agent has a key");
+            assert_eq!(connected.details_json["sessions"][0]["auth"], "agent");
+            call(
+                &tool,
+                json!({ "op": "exec", "name": host, "command": "id" }),
+            )
+            .await
+            .expect("exec");
+        }
+        let explicit = call(
+            &tool,
+            json!({ "op": "connect", "host": "h.example", "name": "k", "key_handle": "deploy" }),
+        )
+        .await
+        .expect_err("a key handle that was asked for is never replaced by the agent");
+        assert!(
+            explicit.to_string().contains("SshCredentialBroker"),
+            "{explicit}"
+        );
+    }
 
     #[tokio::test]
     async fn a_closed_session_leaves_the_host_scan_to_the_others() {

@@ -203,6 +203,8 @@ async fn connect_describe_linux_and_windows_compat_port_forwards_ssh_uri_exec_an
     let caps = vec![
         tcp_cap("prod.example.com", 22),
         tcp_cap("win.example.com", 2222),
+        // The target of the `-R` forward below.
+        tcp_cap("localhost", 3000),
     ];
 
     // 1. Connect Linux session (`prod-box`) and Windows compat session (`win-box`)
@@ -935,7 +937,8 @@ async fn confined_protobuf_stdio_rpc_server_roundtrip() {
         list_out.details_json["sessions"][0]["address"],
         "ops@10.10.0.5:2222"
     );
-    assert_eq!(list_out.details_json["sessions"][0]["auth"], "key");
+    // The module has no credential broker, so it cannot use the `IdentityFile`.
+    assert_eq!(list_out.details_json["sessions"][0]["auth"], "agent");
     let list_str = serde_json::to_string(&list_out).unwrap();
     assert!(
         !list_str.contains("id_staging") && !list_str.contains("ssh-key-"),

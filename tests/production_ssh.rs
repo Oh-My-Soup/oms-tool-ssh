@@ -1396,7 +1396,8 @@ printf 'Linux\n'"#,
                 .with_known_hosts(kh)
                 .with_transport(Arc::clone(&transport) as Arc<dyn SshTransport>),
         );
-        let caps = vec![tcp_cap("tun.example.com", 22)];
+        // The target of `-R` is on this machine, and the server can then reach it.
+        let caps = vec![tcp_cap("tun.example.com", 22), tcp_cap("127.0.0.1", 3000)];
 
         tool.execute(
             make_invocation(

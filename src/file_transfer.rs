@@ -213,7 +213,14 @@ impl SshFileTransfer {
             host: endpoint.host.clone(),
             port: endpoint.port,
         };
-        for presented in self.transport.fetch_host_keys(endpoint).await? {
+        let Some(presented_keys) = self
+            .transport
+            .fetch_host_keys_with_proxy_jump(endpoint, proxy_jump)
+            .await?
+        else {
+            return Ok(());
+        };
+        for presented in presented_keys {
             match self
                 .known_hosts
                 .verify_host_key(&endpoint.host, endpoint.port, &presented)
@@ -546,7 +553,7 @@ impl SshFileTransfer {
         }
 
         let nonce = generate_tmp_nonce();
-        let command = build_write_command(&abs_path, &nonce);
+        let command = build_write_command(&abs_path, &nonce, content.len());
         let outcome = self
             .transport
             .exec_command_with_stdin_and_proxy_jump(
@@ -610,7 +617,12 @@ impl SshFileTransfer {
         }
 
         let nonce = generate_tmp_nonce();
-        let command = build_cas_edit_command(&abs_path, &nonce, expected_sha256.as_hex());
+        let command = build_cas_edit_command(
+            &abs_path,
+            &nonce,
+            expected_sha256.as_hex(),
+            new_content.len(),
+        );
         let outcome = self
             .transport
             .exec_command_with_stdin_and_proxy_jump(
@@ -745,16 +757,28 @@ fn build_read_command(abs_path: &str, max_bytes_plus_one: usize, reject_symlinks
     wrap_posix_sh(&script)
 }
 
-fn build_write_command(abs_path: &str, nonce: &str) -> String {
+/// Script line that ends the upload unless all of its bytes arrived in `$t`. If the connection
+/// breaks, `cat` sees a normal end of its input, and the target would get a part of the content.
+fn complete_upload_guard(content_len: usize) -> String {
+    format!(
+        "if [ \"$(wc -c < \"$t\" | tr -d '[:space:]')\" != \"{content_len}\" ]; then \
+         printf 'the upload was cut off\\n' >&2; \
+         exit 1; \
+         fi; "
+    )
+}
+
+fn build_write_command(abs_path: &str, nonce: &str, content_len: usize) -> String {
     let quoted = shell_single_quote(abs_path);
     let tmp_quoted = shell_single_quote(&format!("{abs_path}.oms-tmp.{nonce}"));
+    let upload_guard = complete_upload_guard(content_len);
     let script = format!(
         "p={quoted}; t={tmp_quoted}; trap 'rm -f -- \"$t\"' 0; \
          if [ -d \"$p\" ]; then exit {EXIT_DIRECTORY}; fi; \
          if [ -e \"$p\" ] && [ ! -L \"$p\" ] && [ ! -f \"$p\" ]; then exit {EXIT_SPECIAL}; fi; \
          umask 077; \
          mkdir -p -- \"$(dirname -- \"$t\")\" && \
-         cat > \"$t\" && {{ \
+         cat > \"$t\" && {{ {upload_guard}\
          if [ -d \"$p\" ]; then exit {EXIT_DIRECTORY}; \
          elif [ -f \"$p\" ] && [ ! -L \"$p\" ]; then cat \"$t\" > \"$p\" || exit 1; \
          elif [ -e \"$p\" ] && [ ! -L \"$p\" ]; then exit {EXIT_SPECIAL}; \
@@ -764,10 +788,16 @@ fn build_write_command(abs_path: &str, nonce: &str) -> String {
     wrap_posix_sh(&script)
 }
 
-fn build_cas_edit_command(abs_path: &str, nonce: &str, expected_hex: &str) -> String {
+fn build_cas_edit_command(
+    abs_path: &str,
+    nonce: &str,
+    expected_hex: &str,
+    content_len: usize,
+) -> String {
     let quoted = shell_single_quote(abs_path);
     let tmp_quoted = shell_single_quote(&format!("{abs_path}.oms-tmp.{nonce}"));
     let expected_quoted = shell_single_quote(expected_hex);
+    let upload_guard = complete_upload_guard(content_len);
     let sha_expr = portable_sha256_expr();
     // Validate target type/existence BEFORE staging into the parent directory so missing paths,
     // missing parents, or symlinks/directories in read-only dirs return NotFound/InvalidArgument
@@ -778,7 +808,7 @@ fn build_cas_edit_command(abs_path: &str, nonce: &str, expected_hex: &str) -> St
          if [ ! -e \"$p\" ]; then exit {EXIT_MISSING}; fi; \
          if [ -d \"$p\" ]; then exit {EXIT_DIRECTORY}; fi; \
          if [ ! -f \"$p\" ]; then exit {EXIT_SPECIAL}; fi; \
-         umask 077; cat > \"$t\" || exit 1; \
+         umask 077; cat > \"$t\" || exit 1; {upload_guard}\
          if [ -L \"$p\" ]; then readlink -- \"$p\" 2>/dev/null; exit {EXIT_SYMLINK}; fi; \
          if [ ! -e \"$p\" ]; then exit {EXIT_MISSING}; fi; \
          if [ -d \"$p\" ]; then exit {EXIT_DIRECTORY}; fi; \
@@ -968,4 +998,50 @@ fn generate_tmp_nonce() -> String {
     hasher.update(state.build_hasher().finish().to_le_bytes());
     let digest = hasher.finalize();
     hex::encode(digest.get(..8).unwrap_or_default())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::{
+        fs,
+        io::Write as _,
+        process::{Command, Stdio},
+    };
+
+    use super::*;
+
+    #[test]
+    fn an_upload_that_was_cut_off_leaves_the_remote_file_alone() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target = tmp.path().join("app.conf");
+        let path = target.to_str().expect("UTF-8 path");
+        let new_content = b"new content";
+        let old_hex = ContentDigest::sha256_of(b"old");
+        let commands = [
+            build_write_command(path, "n", new_content.len()),
+            build_cas_edit_command(path, "n", old_hex.as_hex(), new_content.len()),
+        ];
+        let upload = |command: &str, received: &[u8]| {
+            let mut shell = Command::new("/bin/sh")
+                .args(["-c", command])
+                .stdin(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("run sh");
+            let mut stdin = shell.stdin.take().expect("piped stdin");
+            stdin.write_all(received).expect("send content");
+            drop(stdin);
+            shell.wait().expect("wait").success()
+        };
+
+        for command in commands {
+            fs::write(&target, "old").expect("write");
+            assert!(!upload(&command, b"new con"));
+            assert_eq!(fs::read(&target).expect("read"), b"old");
+
+            assert!(upload(&command, new_content));
+            assert_eq!(fs::read(&target).expect("read"), new_content);
+        }
+        assert_eq!(fs::read_dir(tmp.path()).expect("list").count(), 1);
+    }
 }

@@ -277,7 +277,7 @@ impl ConfinedOpenSshTransport {
             AuthMethod::KeyHandle(handle) => {
                 let broker = self.credential_broker.as_ref().ok_or_else(|| {
                     SshError::InvalidArgument(
-                        "the OpenSSH transport cannot use a key handle, a password handle or an ssh_config `IdentityFile` without a configured SshCredentialBroker"
+                        "the OpenSSH transport cannot use a key handle or a password handle without a configured SshCredentialBroker"
                             .to_owned(),
                     )
                 })?;
@@ -288,7 +288,7 @@ impl ConfinedOpenSshTransport {
             AuthMethod::PasswordHandle(handle) => {
                 let broker = self.credential_broker.as_ref().ok_or_else(|| {
                     SshError::InvalidArgument(
-                        "the OpenSSH transport cannot use a key handle, a password handle or an ssh_config `IdentityFile` without a configured SshCredentialBroker"
+                        "the OpenSSH transport cannot use a key handle or a password handle without a configured SshCredentialBroker"
                             .to_owned(),
                     )
                 })?;

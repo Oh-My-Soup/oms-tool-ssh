@@ -34,7 +34,8 @@ pub(super) struct ActiveSessionRecord {
     pub(super) proxy_jump: Vec<SshEndpoint>,
     pub(super) host_info: Option<SshHostInfo>,
     pub(super) forwards: Vec<SshPortForward>,
-    pub(super) verified_fingerprint: String,
+    /// `None` if only the transport itself saw the key.
+    pub(super) verified_fingerprint: Option<String>,
 }
 
 impl fmt::Debug for ActiveSessionRecord {
@@ -85,7 +86,7 @@ impl ActiveSessionRecord {
             host_info: self.host_info.clone(),
             ad_hoc: true,
             forwards: self.forwards.clone(),
-            host_key_fingerprint: Some(self.verified_fingerprint.clone()),
+            host_key_fingerprint: self.verified_fingerprint.clone(),
         }
     }
 }
