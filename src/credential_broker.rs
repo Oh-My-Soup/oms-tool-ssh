@@ -617,10 +617,28 @@ mod tests {
                 fs::symlink_metadata(&askpass.program).unwrap().mode() & 0o777,
                 0o700
             );
-            let output = std::process::Command::new(&askpass.program)
-                .env(ASKPASS_SECRET_FILE_ENV, &askpass.secret_file)
-                .output()
-                .expect("run askpass helper");
+            // Parallel Linux tests can hit transient ETXTBSY (`rust-lang/rust#114554`) when
+            // another test thread forks while `materialize_password` holds `askpass.program` open
+            // for writing.
+            let output = {
+                let mut remaining_retries = 10u32;
+                loop {
+                    match std::process::Command::new(&askpass.program)
+                        .env(ASKPASS_SECRET_FILE_ENV, &askpass.secret_file)
+                        .output()
+                    {
+                        Err(err)
+                            if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                                && remaining_retries > 0 =>
+                        {
+                            remaining_retries -= 1;
+                            std::thread::sleep(std::time::Duration::from_millis(15));
+                        }
+                        result => break result,
+                    }
+                }
+            }
+            .expect("run askpass helper");
             assert!(output.status.success(), "{output:?}");
             assert_eq!(
                 String::from_utf8(output.stdout).unwrap(),

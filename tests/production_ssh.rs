@@ -1340,7 +1340,9 @@ mod unix_production_end_to_end {
 
     use super::*;
 
-    fn write_posix_script(path: &Path, body: &str) {
+    /// Another process writes the script so no thread in this test binary can hold it open for
+    /// writing across another thread's `fork()` (avoiding Linux `ETXTBSY`, rust-lang/rust#114554).
+    pub(super) fn write_posix_script(path: &Path, body: &str) {
         let status = Command::new("/bin/sh")
             .args([
                 "-c",
@@ -3698,8 +3700,6 @@ async fn unforward_and_disconnect_stop_forwards_scoped_by_user_auth_and_proxy_ju
 #[cfg(unix)]
 #[tokio::test]
 async fn proxy_jump_and_direct_sibling_sessions_isolate_forwards_and_control_master() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let tmp = tempfile::tempdir().expect("tempdir");
     let kh_file = tmp.path().join("known_hosts");
     let log_file = tmp.path().join("sibling_jump_argv.log");
@@ -3743,15 +3743,13 @@ async fn proxy_jump_and_direct_sibling_sessions_isolate_forwards_and_control_mas
 
     // 2. End-to-end SshTool connect + forward with both bastioned and direct sessions on same host.
     let fake_ssh = tmp.path().join("fake_sibling_ssh");
-    fs::write(
+    unix_production_end_to_end::write_posix_script(
         &fake_ssh,
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    -N) exec sleep 30 ;;\n  esac\ndone\nprintf 'Linux\\n'\n",
+        &format!(
+            "printf '%s\\n' \"$*\" >> '{}'\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    -N) exec sleep 30 ;;\n  esac\ndone\nprintf 'Linux\\n'",
             log_file.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&fake_ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let ssh_cfg = SshConfigFile::parse(
         r"
@@ -3918,15 +3916,13 @@ Host direct-target
     //    clobber the bastioned session's ProxyJump on subsequent `op="forward"` calls.
     let ded_log_file = tmp.path().join("dedicated_sibling_jump.log");
     let fake_ded_ssh = tmp.path().join("fake_dedicated_sibling_ssh");
-    fs::write(
+    unix_production_end_to_end::write_posix_script(
         &fake_ded_ssh,
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    -N) exec sleep 30 ;;\n  esac\ndone\nprintf 'Linux\\n'\n",
+        &format!(
+            "printf '%s\\n' \"$*\" >> '{}'\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    -N) exec sleep 30 ;;\n  esac\ndone\nprintf 'Linux\\n'",
             ded_log_file.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&fake_ded_ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let mut kh_ded = KnownHostsStore::new();
     kh_ded.pin_host_key("10.90.0.10", 22, &key);
@@ -4044,8 +4040,6 @@ Host direct-target
 #[cfg(unix)]
 #[tokio::test]
 async fn persistent_remote_shell_drains_large_stderr_without_deadlocking() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let tmp = tempfile::tempdir().expect("tempdir");
     let kh_file = tmp.path().join("known_hosts");
     let key = PresentedHostKey::ed25519_from_raw_32([0x64; 32]);
@@ -4055,12 +4049,10 @@ async fn persistent_remote_shell_drains_large_stderr_without_deadlocking() {
     // buffers) before executing the remote `sh -s` command. Without continuous stderr draining
     // this deadlocks in write(2).
     let fake_ssh = tmp.path().join("fake_noisy_stderr_ssh");
-    fs::write(
+    unix_production_end_to_end::write_posix_script(
         &fake_ssh,
-        "#!/bin/sh\ndd if=/dev/zero bs=1024 count=256 2>/dev/null | tr '\\0' 'E' >&2\ncmd=\"\"\nfor arg in \"$@\"; do cmd=\"$arg\"; done\nexec /bin/sh -c \"$cmd\"\n",
-    )
-    .unwrap();
-    fs::set_permissions(&fake_ssh, fs::Permissions::from_mode(0o755)).unwrap();
+        "dd if=/dev/zero bs=1024 count=256 2>/dev/null | tr '\\0' 'E' >&2\ncmd=\"\"\nfor arg in \"$@\"; do cmd=\"$arg\"; done\nexec /bin/sh -c \"$cmd\"",
+    );
 
     let transport = Arc::new(ConfinedOpenSshTransport::new(
         OpenSshCommandBuilder::new(&fake_ssh, &kh_file),
