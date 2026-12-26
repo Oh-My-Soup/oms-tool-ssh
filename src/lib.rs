@@ -24,23 +24,44 @@
 #![forbid(unsafe_code)]
 
 mod auth;
+pub mod control_master;
+pub mod credential_broker;
 mod endpoint;
 mod error;
+pub mod file_transfer;
 mod host_glob;
 mod host_info;
 pub mod known_hosts;
+pub mod persistent_shell;
 pub mod security;
 mod session_info;
 pub mod ssh_config;
 pub mod tool;
+pub mod tramp;
 pub mod transport;
 pub mod uri;
 
 use std::sync::Arc;
 
 pub use auth::AuthMethod;
+pub use control_master::{
+    ControlCommand, ControlMasterConfig, ControlMasterEntry, ControlMasterManager,
+    ControlMasterSnapshot, DEFAULT_CONTROL_PERSIST_SECS, DEFAULT_MAX_CONTROL_MASTERS,
+    MAX_CONTROL_MASTERS_CAP, MAX_CONTROL_PERSIST_SECS, MIN_CONTROL_PERSIST_SECS,
+    control_path_fits_sun_path, supports_control_master,
+};
+pub use credential_broker::{
+    ASKPASS_SECRET_FILE_ENV, AskpassConfig, BrokeredPassword, BrokeredPrivateKey,
+    EphemeralCredentialGuard, InMemorySshCredentialBroker, MAX_BROKERED_KEY_BYTES,
+    MAX_BROKERED_PASSWORD_BYTES, SshCredentialBroker,
+};
 pub use endpoint::{DEFAULT_SSH_PORT, SshEndpoint};
 pub use error::SshError;
+pub use file_transfer::{
+    DEFAULT_MAX_TRANSFER_BYTES, DEFAULT_TRANSFER_TIMEOUT_MS, MAX_REMOTE_DIR_LIST_BYTES,
+    MAX_TRANSFER_BYTES_CAP, RemoteCasReadResult, RemoteCasWriteResult, RemoteDirEntry,
+    RemoteFileKind, RemoteStatResult, SshFileTransfer, SshFileTransferConfig,
+};
 pub use host_info::{SshHostInfo, describe_host_info};
 pub use known_hosts::{
     KnownHostsStore, PresentedHostKey, SUPPORTED_HOST_KEY_ALGORITHMS, VerifiedHostKey,
@@ -50,6 +71,13 @@ use oms_contracts::{ConnectionEpoch, ContractSlot, TrustClass};
 pub use oms_sdk::Tool as ToolExecutor;
 use oms_sdk::{RpcToolServer, SdkError, default_handshake_info};
 use oms_wire::{WireLimits, proto::HandshakeInfo};
+pub use persistent_shell::{
+    DEFAULT_SHELL_MAX_OUTPUT_BYTES, MAX_PERSISTENT_SHELL_COMMAND_BYTES,
+    MAX_PERSISTENT_SHELL_SESSIONS_CAP, MAX_SHELL_OUTPUT_BYTES_CAP, MAX_STATE_TRAILER_BYTES,
+    ParsedShellFrame, PersistentRemoteShell, PersistentShellLimits, PersistentShellManager,
+    PosixRemoteShell, RemoteShellExecOutcome, RemoteShellState, ShellEpoch, ShellFrameParser,
+    build_framed_shell_packet, generate_frame_nonce,
+};
 pub use security::{
     MAX_SESSION_NAME_LEN, ParsedDestination, PortForwardPolicy, SshForwardType, SshPortForward,
     StructuredForwardInput, enforce_port_forward_policy, is_loopback_host, parse_port_forward_str,
@@ -59,15 +87,20 @@ pub use security::{
 };
 pub use session_info::{SshSessionInfo, describe_session};
 pub use ssh_config::{
-    ConfigTrustLevel, ResolvedHostConfig, SshConfigFile, derive_opaque_identity_handle,
+    ConfigTrustLevel, MAX_PROXY_JUMP_HOPS, MAX_SSH_CONFIG_BYTES, ResolvedHostConfig, SshConfigFile,
+    derive_opaque_identity_handle,
 };
 pub use tool::{
     DEFAULT_EXEC_TIMEOUT_MS, DEFAULT_MAX_OUTPUT_BYTES, MAX_EXEC_TIMEOUT_MS, MAX_OUTPUT_BYTES_CAP,
     OPENSSH_CLIENT_HANDLE, SSH_TOOL_ID, SshOp, SshTool, SshToolConfig,
 };
+pub use tramp::{
+    MAX_TRAMP_PATH_LEN, TrampPath, TrampPathSyntax, encode_ssh_path, validate_remote_path,
+};
 pub use transport::{
-    BuiltOpenSshCommand, ConfinedOpenSshTransport, MockSshTransport, OpenSshCommandBuilder,
-    OpenSshExecutionMode, RecordedSshExec, SshExecOutcome, SshTransport,
+    BuiltOpenSshCommand, ConfinedOpenSshTransport, ControlMasterArgMode, MockSshTransport,
+    OpenSshCommandBuilder, OpenSshCommandOptions, OpenSshExecutionMode, RecordedSshExec,
+    SshExecOutcome, SshTransport,
 };
 pub use uri::{ParsedSshUri, ResolvedSshLocation, parse_ssh_uri, resolve_ssh_uri};
 

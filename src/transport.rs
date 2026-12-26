@@ -5,12 +5,15 @@
 pub(crate) mod installed_client;
 mod mock;
 mod openssh_command;
-mod openssh_process;
+pub(crate) mod openssh_process;
 mod ssh_transport;
 
+pub(crate) use self::openssh_process::SpawnedShellProcess;
 pub use self::{
     mock::{MockSshTransport, RecordedSshExec},
-    openssh_command::{BuiltOpenSshCommand, OpenSshCommandBuilder},
+    openssh_command::{
+        BuiltOpenSshCommand, ControlMasterArgMode, OpenSshCommandBuilder, OpenSshCommandOptions,
+    },
     openssh_process::{ConfinedOpenSshTransport, OpenSshExecutionMode},
     ssh_transport::{SshExecOutcome, SshTransport},
 };

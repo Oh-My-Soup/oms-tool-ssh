@@ -56,11 +56,13 @@ pub struct SshPortForward {
 }
 
 impl SshPortForward {
-    /// Host and port that a local forward reaches from the server. `None` for loopback targets and
-    /// other kinds of forward. An IPv6 host has brackets.
-    pub(crate) fn remote_target(&self) -> Option<(String, u16)> {
+    /// Host and port that the forward contacts: from the server for `-L`, and from this machine for
+    /// `-R`. `None` for a loopback target of `-L`, which is the server itself, and for `-D`. The
+    /// loopback target of `-R` is this machine, which the server can then reach. An IPv6 host has
+    /// brackets.
+    pub(crate) fn contacted_target(&self) -> Option<(String, u16)> {
         let (host, port) = (self.target_host.as_deref()?, self.target_port?);
-        if self.forward_type != SshForwardType::Local || is_loopback_host(host) {
+        if self.forward_type == SshForwardType::Local && is_loopback_host(host) {
             return None;
         }
         let bare = host
@@ -363,7 +365,7 @@ pub fn is_loopback_host(addr: &str) -> bool {
 /// Enforce port-forward security policy:
 /// - Rejects non-loopback `bind_address` (`0.0.0.0`, `[::]`, external interfaces) unless granted.
 /// - Rejects privileged `listen_port < 1024` unless granted.
-/// - Validates `NetworkConnect` capability when `-L` forwards to a non-loopback third-party target host.
+/// - Validates `NetworkConnect` capability for the target of `-R`, and for that of `-L` unless it is loopback.
 pub fn enforce_port_forward_policy(
     forward: &SshPortForward,
     policy: PortForwardPolicy,
@@ -384,16 +386,9 @@ pub fn enforce_port_forward_policy(
         )));
     }
 
-    if enforce_capabilities && forward.forward_type == SshForwardType::Local {
-        if let (Some(target_host), Some(target_port)) = (&forward.target_host, forward.target_port)
-        {
-            if !is_loopback_host(target_host) {
-                let bare_target = target_host
-                    .strip_prefix('[')
-                    .and_then(|rest| rest.strip_suffix(']'))
-                    .unwrap_or(target_host);
-                verify_network_connect_capability(bare_target, target_port, granted_capabilities)?;
-            }
+    if enforce_capabilities {
+        if let Some((host, port)) = forward.contacted_target() {
+            verify_network_connect_capability(&host, port, granted_capabilities)?;
         }
     }
 

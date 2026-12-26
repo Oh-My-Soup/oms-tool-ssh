@@ -41,13 +41,23 @@ impl SshTool {
         }
 
         let (target_name, remote_cwd) = self.resolve_exec_session(input)?;
-        let (endpoint, auth) = self.open_session(&target_name)?;
+        let (endpoint, auth, proxy_jump) = self.open_session_with_proxy_jump(&target_name)?;
 
-        // 1. Re-validate NetworkConnect (+ optional SecretUse) capability before execution.
+        // 1. Re-validate NetworkConnect (+ optional SecretUse) capability before execution,
+        //    including any ProxyJump hops bound to this session.
         self.enforce_endpoint_capabilities(&endpoint, &auth, &invocation.granted_capabilities)?;
+        for jump_hop in &proxy_jump {
+            self.enforce_endpoint_capabilities(
+                jump_hop,
+                &crate::auth::AuthMethod::Agent,
+                &invocation.granted_capabilities,
+            )?;
+        }
 
         // 2. Mandatory host-key re-verification before exec (MITM fail-closed!).
-        let verified_fp = self.verify_endpoint_host_key(&endpoint).await?;
+        let verified_fp = self
+            .verify_endpoint_host_key(&endpoint, &proxy_jump)
+            .await?;
 
         let timeout_ms = match input.timeout_ms {
             None => self.config.default_exec_timeout_ms,
@@ -76,10 +86,12 @@ impl SshTool {
         let outcome = self
             .config
             .transport
-            .exec_command(
+            .exec_command_with_stdin_and_proxy_jump(
                 &endpoint,
                 &auth,
                 &effective_command,
+                &[],
+                &proxy_jump,
                 Duration::from_millis(timeout_ms),
                 max_output_bytes,
                 &mut ctx.cancel,
