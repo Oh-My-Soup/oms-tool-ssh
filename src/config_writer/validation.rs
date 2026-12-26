@@ -23,6 +23,7 @@ const FORBIDDEN_DIRECTIVES: &[&str] = &[
     "knownhostscommand",
     "pkcs11provider",
     "securitykeyprovider",
+    "matchexec",
 ];
 
 /// Field keys indicating plaintext credentials or secret material that must never be stored.
@@ -198,7 +199,8 @@ pub(super) fn validate_config_path_field(
                 .to_owned(),
         });
     }
-    if raw == "." || raw.ends_with('/') || raw.ends_with('\\') {
+    if raw.ends_with('/') || raw.ends_with('\\') || raw.split(['/', '\\']).next_back() == Some(".")
+    {
         return Err(SshConfigWriterError::InvalidPathField {
             field,
             reason: "path must point to a file, not a directory".to_owned(),
@@ -242,27 +244,56 @@ pub(super) fn validate_config_path_field(
 }
 
 pub(super) fn validate_sha256_fingerprint(raw: &str) -> Result<(), SshConfigWriterError> {
+    const MAX_FINGERPRINT_LEN: usize = "SHA256:".len() + 44;
+
     if raw.is_empty() {
         return Err(SshConfigWriterError::InvalidFingerprint(
             "host_key_fingerprint must not be empty".to_owned(),
         ));
     }
+    if raw.len() > MAX_FINGERPRINT_LEN {
+        return Err(SshConfigWriterError::InvalidFingerprint(format!(
+            "host_key_fingerprint exceeds canonical length of {MAX_FINGERPRINT_LEN} bytes"
+        )));
+    }
+    reject_raw_credential_text(raw, "host_key_fingerprint")?;
     validate_no_control_chars(raw, "host_key_fingerprint")
         .map_err(|err| SshConfigWriterError::OptionInjectionBlocked(err.to_string()))?;
-    reject_dangerous_directives(raw, "host_key_fingerprint")?;
-    reject_raw_credential_text(raw, "host_key_fingerprint")?;
     if raw.chars().any(char::is_whitespace) || raw.contains('%') || raw.starts_with('-') {
         return Err(SshConfigWriterError::OptionInjectionBlocked(
             "host_key_fingerprint contains forbidden characters".to_owned(),
         ));
     }
+    reject_dangerous_directives(raw, "host_key_fingerprint")?;
     let Some(encoded) = raw.strip_prefix("SHA256:") else {
         return Err(SshConfigWriterError::InvalidFingerprint(
             "host_key_fingerprint must start with `SHA256:`".to_owned(),
         ));
     };
+    let unpadded = match encoded.len() {
+        43 if !encoded.contains('=') => encoded,
+        44 => {
+            let Some(head) = encoded.strip_suffix('=') else {
+                return Err(SshConfigWriterError::InvalidFingerprint(
+                    "44-character SHA256 fingerprint must end with a single `=` pad".to_owned(),
+                ));
+            };
+            if head.contains('=') {
+                return Err(SshConfigWriterError::InvalidFingerprint(
+                    "SHA256 fingerprint contains invalid `=` padding".to_owned(),
+                ));
+            }
+            head
+        }
+        _ => {
+            return Err(SshConfigWriterError::InvalidFingerprint(
+                "SHA256 fingerprint must be 43 unpadded (or 44 single-padded) base64 characters"
+                    .to_owned(),
+            ));
+        }
+    };
     let decoded = base64::engine::general_purpose::STANDARD_NO_PAD
-        .decode(encoded.trim_end_matches('='))
+        .decode(unpadded)
         .map_err(|err| {
             SshConfigWriterError::InvalidFingerprint(format!("invalid base64 fingerprint: {err}"))
         })?;
@@ -369,11 +400,6 @@ pub(super) fn reject_dangerous_directives(
                 "`{field}` contains forbidden SSH directive `{forbidden}`"
             )));
         }
-    }
-    if lower.contains("match exec") {
-        return Err(SshConfigWriterError::DangerousDirectiveRejected(format!(
-            "`{field}` contains forbidden SSH directive `match exec`"
-        )));
     }
     Ok(())
 }

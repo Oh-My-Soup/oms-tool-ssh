@@ -1,19 +1,19 @@
 //! Hardened `ssh.json` host configuration writer with fail-closed input validation,
-//! symlink/traversal confinement, bounded reads, private atomic `0o600` persistence,
-//! and strict credential / option-injection rejection.
+//! symlink/traversal confinement, bounded reads, cross-thread/process exclusive locking,
+//! private atomic `0o600` persistence, and strict credential / option-injection rejection.
 
 mod parse;
+mod storage;
 #[cfg(test)]
 mod tests;
 mod validation;
 
 use std::{
     collections::BTreeMap,
-    fs, io,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
-use oms_platform_fs_safe::{ConfinedRoot, EntryKind, FsSafeError, validate_relative_path};
+use oms_platform_fs_safe::{ConfinedRoot, FsSafeError, validate_relative_path};
 use oms_platform_user::private;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -21,6 +21,11 @@ use thiserror::Error;
 pub use self::validation::validate_host_alias;
 use self::{
     parse::parse_and_validate_document,
+    storage::{
+        acquire_exclusive_lock, check_existing_target_present, ensure_confined_parent_and_target,
+        map_fs_safe_error, map_private_fs_error, open_existing_confined_root,
+        try_acquire_shared_lock, validate_no_parent_traversal,
+    },
     validation::{
         map_host_ssh_error, reject_dangerous_directives, reject_raw_credential_text,
         validate_config_path_field, validate_description_field, validate_host_address,
@@ -419,7 +424,8 @@ struct StoredSshHostRecord {
 
 /// Hardened reader and atomic `0o600` writer for `ssh.json` host configurations.
 ///
-/// Uses [`ConfinedRoot`] for symlink-proof, bounded reads and
+/// Uses [`ConfinedRoot`] for symlink-proof, bounded reads, a private confined sibling lockfile
+/// for cross-thread/cross-process read-modify-write serialization, and
 /// [`oms_platform_user::private::replace_file`] for atomic private persistence, while never
 /// silently overwriting corrupt, oversized, or symlinked configuration files.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -528,13 +534,105 @@ impl SshHostConfigWriter {
     /// Load and strictly validate `ssh.json`.
     ///
     /// Returns an empty [`SshHostConfigFile`] if the config file (or its not-yet-created parent
-    /// directory) does not exist. Fails closed on symlinks, non-regular files, oversized files
-    /// (checking `truncated` on bounded reads), corrupt JSON, forbidden directives, or raw
-    /// credential fields.
+    /// directory) does not exist. Acquires a shared OS lock when the sibling lockfile is present,
+    /// and fails closed on symlinks, non-regular files, oversized files (checking `truncated` on
+    /// bounded reads), corrupt JSON, forbidden directives, or raw credential fields.
     pub fn load(&self) -> Result<SshHostConfigFile, SshConfigWriterError> {
-        let Some(root) = self.open_existing_confined_root()? else {
+        let Some(root) = open_existing_confined_root(&self.root_dir)? else {
             return Ok(SshHostConfigFile::default());
         };
+        let _shared_lock = try_acquire_shared_lock(&root, &self.root_dir, &self.relative_path)?;
+        self.load_from_root(&root)
+    }
+
+    /// List all validated host entries in deterministic alias order.
+    pub fn list(&self) -> Result<Vec<SshHostEntry>, SshConfigWriterError> {
+        let config = self.load()?;
+        Ok(config.hosts.into_values().collect())
+    }
+
+    /// Validate and add a new host entry to `ssh.json` under an exclusive OS lock.
+    ///
+    /// Rejects duplicate aliases, invalid/injected fields, host-count overflow, and never
+    /// clobbers an existing corrupt, oversized, or symlinked file.
+    pub fn add(&self, entry: SshHostEntry) -> Result<SshHostEntry, SshConfigWriterError> {
+        entry.validate()?;
+        let (root, target_path) =
+            ensure_confined_parent_and_target(&self.root_dir, &self.relative_path)?;
+        let _exclusive_lock = acquire_exclusive_lock(&root, &self.root_dir, &self.relative_path)?;
+        let mut config = self.load_from_root(&root)?;
+        if config.hosts.contains_key(&entry.alias) {
+            return Err(SshConfigWriterError::DuplicateHostAlias(entry.alias));
+        }
+        let next_count =
+            config
+                .hosts
+                .len()
+                .checked_add(1)
+                .ok_or(SshConfigWriterError::HostLimitExceeded {
+                    limit: self.max_hosts,
+                })?;
+        if next_count > self.max_hosts {
+            return Err(SshConfigWriterError::HostLimitExceeded {
+                limit: self.max_hosts,
+            });
+        }
+        config.hosts.insert(entry.alias.clone(), entry.clone());
+        self.write_config_locked(&root, &target_path, &config)?;
+        Ok(entry)
+    }
+
+    /// Validate and update an existing host entry in `ssh.json` under an exclusive OS lock.
+    ///
+    /// Fails closed with [`SshConfigWriterError::HostNotFound`] if the alias does not exist, and
+    /// never clobbers an existing corrupt, oversized, or symlinked file.
+    pub fn update(&self, entry: SshHostEntry) -> Result<SshHostEntry, SshConfigWriterError> {
+        entry.validate()?;
+        let Some(root) = open_existing_confined_root(&self.root_dir)? else {
+            return Err(SshConfigWriterError::HostNotFound(entry.alias));
+        };
+        let target_path = self.config_path();
+        if !check_existing_target_present(&root, &self.relative_path, &target_path)? {
+            return Err(SshConfigWriterError::HostNotFound(entry.alias));
+        }
+        let _exclusive_lock = acquire_exclusive_lock(&root, &self.root_dir, &self.relative_path)?;
+        let mut config = self.load_from_root(&root)?;
+        if !config.hosts.contains_key(&entry.alias) {
+            return Err(SshConfigWriterError::HostNotFound(entry.alias));
+        }
+        config.hosts.insert(entry.alias.clone(), entry.clone());
+        self.write_config_locked(&root, &target_path, &config)?;
+        Ok(entry)
+    }
+
+    /// Remove an existing host entry by `alias` from `ssh.json` under an exclusive OS lock,
+    /// returning the removed entry.
+    ///
+    /// Fails closed if `alias` is invalid or absent, or if the existing file is corrupt,
+    /// oversized, or a symlink.
+    pub fn remove(&self, alias: &str) -> Result<SshHostEntry, SshConfigWriterError> {
+        validate_host_alias(alias)?;
+        let Some(root) = open_existing_confined_root(&self.root_dir)? else {
+            return Err(SshConfigWriterError::HostNotFound(alias.to_owned()));
+        };
+        let target_path = self.config_path();
+        if !check_existing_target_present(&root, &self.relative_path, &target_path)? {
+            return Err(SshConfigWriterError::HostNotFound(alias.to_owned()));
+        }
+        let _exclusive_lock = acquire_exclusive_lock(&root, &self.root_dir, &self.relative_path)?;
+        let mut config = self.load_from_root(&root)?;
+        let removed = config
+            .hosts
+            .remove(alias)
+            .ok_or_else(|| SshConfigWriterError::HostNotFound(alias.to_owned()))?;
+        self.write_config_locked(&root, &target_path, &config)?;
+        Ok(removed)
+    }
+
+    fn load_from_root(
+        &self,
+        root: &ConfinedRoot,
+    ) -> Result<SshHostConfigFile, SshConfigWriterError> {
         let bounded = match root.read_file_bounded(&self.relative_path, self.max_file_bytes) {
             Ok(read_res) => read_res,
             Err(FsSafeError::NotFound { .. }) => return Ok(SshHostConfigFile::default()),
@@ -553,175 +651,12 @@ impl SshHostConfigWriter {
         parse_and_validate_document(&content, self.max_hosts)
     }
 
-    /// List all validated host entries in deterministic alias order.
-    pub fn list(&self) -> Result<Vec<SshHostEntry>, SshConfigWriterError> {
-        let config = self.load()?;
-        Ok(config.hosts.into_values().collect())
-    }
-
-    /// Validate and add a new host entry to `ssh.json`.
-    ///
-    /// Rejects duplicate aliases, invalid/injected fields, host-count overflow, and never
-    /// clobbers an existing corrupt, oversized, or symlinked file.
-    pub fn add(&self, entry: SshHostEntry) -> Result<SshHostEntry, SshConfigWriterError> {
-        entry.validate()?;
-        let mut config = self.load()?;
-        if config.hosts.contains_key(&entry.alias) {
-            return Err(SshConfigWriterError::DuplicateHostAlias(entry.alias));
-        }
-        let next_count =
-            config
-                .hosts
-                .len()
-                .checked_add(1)
-                .ok_or(SshConfigWriterError::HostLimitExceeded {
-                    limit: self.max_hosts,
-                })?;
-        if next_count > self.max_hosts {
-            return Err(SshConfigWriterError::HostLimitExceeded {
-                limit: self.max_hosts,
-            });
-        }
-        config.hosts.insert(entry.alias.clone(), entry.clone());
-        self.write_config(&config)?;
-        Ok(entry)
-    }
-
-    /// Validate and update an existing host entry in `ssh.json`.
-    ///
-    /// Fails closed with [`SshConfigWriterError::HostNotFound`] if the alias does not exist, and
-    /// never clobbers an existing corrupt, oversized, or symlinked file.
-    pub fn update(&self, entry: SshHostEntry) -> Result<SshHostEntry, SshConfigWriterError> {
-        entry.validate()?;
-        let mut config = self.load()?;
-        if !config.hosts.contains_key(&entry.alias) {
-            return Err(SshConfigWriterError::HostNotFound(entry.alias));
-        }
-        config.hosts.insert(entry.alias.clone(), entry.clone());
-        self.write_config(&config)?;
-        Ok(entry)
-    }
-
-    /// Remove an existing host entry by `alias` from `ssh.json`, returning the removed entry.
-    ///
-    /// Fails closed if `alias` is invalid or absent, or if the existing file is corrupt,
-    /// oversized, or a symlink.
-    pub fn remove(&self, alias: &str) -> Result<SshHostEntry, SshConfigWriterError> {
-        validate_host_alias(alias)?;
-        let mut config = self.load()?;
-        let removed = config
-            .hosts
-            .remove(alias)
-            .ok_or_else(|| SshConfigWriterError::HostNotFound(alias.to_owned()))?;
-        self.write_config(&config)?;
-        Ok(removed)
-    }
-
-    fn open_existing_confined_root(&self) -> Result<Option<ConfinedRoot>, SshConfigWriterError> {
-        reject_symlink_in_ancestry(&self.root_dir)?;
-        match fs::symlink_metadata(&self.root_dir) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(SshConfigWriterError::SymlinkOrEscapeBlocked {
-                        path: self.root_dir.display().to_string(),
-                        reason: "config parent directory is a symlink".to_owned(),
-                    });
-                }
-                if !meta.is_dir() {
-                    return Err(SshConfigWriterError::SymlinkOrEscapeBlocked {
-                        path: self.root_dir.display().to_string(),
-                        reason: "config parent path is not a directory".to_owned(),
-                    });
-                }
-                let root = ConfinedRoot::open(&self.root_dir)
-                    .map_err(|err| map_fs_safe_error(err, &self.root_dir))?;
-                Ok(Some(root))
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(SshConfigWriterError::Io {
-                operation: "inspect config parent directory",
-                detail: err.to_string(),
-            }),
-        }
-    }
-
-    fn ensure_confined_parent_and_target(&self) -> Result<PathBuf, SshConfigWriterError> {
-        reject_symlink_in_ancestry(&self.root_dir)?;
-        private::create_dir_all(&self.root_dir).map_err(|err| {
-            map_private_fs_error(&err, "create private config directory", &self.root_dir)
-        })?;
-
-        let root = ConfinedRoot::open(&self.root_dir)
-            .map_err(|err| map_fs_safe_error(err, &self.root_dir))?;
-
-        let components = validate_relative_path(&self.relative_path).map_err(|err| {
-            SshConfigWriterError::SymlinkOrEscapeBlocked {
-                path: self.relative_path.clone(),
-                reason: err.to_string(),
-            }
-        })?;
-
-        if components.len() > 1 {
-            let parent_count = components.len().saturating_sub(1);
-            let mut rel_prefix = String::new();
-            let mut fs_prefix = self.root_dir.clone();
-            for component in components.iter().take(parent_count) {
-                if !rel_prefix.is_empty() {
-                    rel_prefix.push('/');
-                }
-                rel_prefix.push_str(component);
-                fs_prefix.push(component);
-                match root.stat_entry(&rel_prefix) {
-                    Ok(info) if info.kind == EntryKind::Directory => {}
-                    Ok(info) if info.kind == EntryKind::Symlink => {
-                        return Err(SshConfigWriterError::SymlinkOrEscapeBlocked {
-                            path: fs_prefix.display().to_string(),
-                            reason: "config subdirectory is a symlink".to_owned(),
-                        });
-                    }
-                    Ok(info) => {
-                        return Err(SshConfigWriterError::SymlinkOrEscapeBlocked {
-                            path: fs_prefix.display().to_string(),
-                            reason: format!("expected directory, found {:?}", info.kind),
-                        });
-                    }
-                    Err(FsSafeError::NotFound { .. }) => {
-                        private::create_dir_all(&fs_prefix).map_err(|err| {
-                            map_private_fs_error(
-                                &err,
-                                "create private config subdirectory",
-                                &fs_prefix,
-                            )
-                        })?;
-                    }
-                    Err(err) => return Err(map_fs_safe_error(err, &fs_prefix)),
-                }
-            }
-        }
-
-        let target_path = self.config_path();
-        match root.stat_entry(&self.relative_path) {
-            Ok(info) if info.kind == EntryKind::File => {}
-            Ok(info) if info.kind == EntryKind::Symlink => {
-                return Err(SshConfigWriterError::SymlinkOrEscapeBlocked {
-                    path: target_path.display().to_string(),
-                    reason: "target ssh.json path is a symlink".to_owned(),
-                });
-            }
-            Ok(info) => {
-                return Err(SshConfigWriterError::SymlinkOrEscapeBlocked {
-                    path: target_path.display().to_string(),
-                    reason: format!("target ssh.json is not a regular file ({:?})", info.kind),
-                });
-            }
-            Err(FsSafeError::NotFound { .. }) => {}
-            Err(err) => return Err(map_fs_safe_error(err, &target_path)),
-        }
-
-        Ok(target_path)
-    }
-
-    fn write_config(&self, config: &SshHostConfigFile) -> Result<(), SshConfigWriterError> {
+    fn write_config_locked(
+        &self,
+        root: &ConfinedRoot,
+        target_path: &Path,
+        config: &SshHostConfigFile,
+    ) -> Result<(), SshConfigWriterError> {
         if config.hosts.len() > self.max_hosts {
             return Err(SshConfigWriterError::HostLimitExceeded {
                 limit: self.max_hosts,
@@ -754,105 +689,9 @@ impl SshHostConfigWriter {
             });
         }
 
-        let target_path = self.ensure_confined_parent_and_target()?;
-        private::replace_file(&target_path, serialized.as_bytes()).map_err(|err| {
-            map_private_fs_error(&err, "atomically persist private ssh.json", &target_path)
+        let _present = check_existing_target_present(root, &self.relative_path, target_path)?;
+        private::replace_file(target_path, serialized.as_bytes()).map_err(|err| {
+            map_private_fs_error(&err, "atomically persist private ssh.json", target_path)
         })
-    }
-}
-
-fn validate_no_parent_traversal(path: &Path) -> Result<(), SshConfigWriterError> {
-    if let Some(text) = path.to_str() {
-        validate_no_control_chars(text, "config_path")
-            .map_err(|err| SshConfigWriterError::OptionInjectionBlocked(err.to_string()))?;
-    }
-    for component in path.components() {
-        if matches!(component, Component::ParentDir) {
-            return Err(SshConfigWriterError::SymlinkOrEscapeBlocked {
-                path: path.display().to_string(),
-                reason: "parent directory traversal (`..`) is not allowed".to_owned(),
-            });
-        }
-    }
-    Ok(())
-}
-
-fn reject_symlink_in_ancestry(dir: &Path) -> Result<(), SshConfigWriterError> {
-    let mut prefix = PathBuf::new();
-    for component in dir.components() {
-        prefix.push(component.as_os_str());
-        if matches!(component, Component::RootDir | Component::Prefix(_)) {
-            continue;
-        }
-        if cfg!(target_os = "macos") && matches!(prefix.to_str(), Some("/tmp" | "/var" | "/etc")) {
-            continue;
-        }
-        match fs::symlink_metadata(&prefix) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(SshConfigWriterError::SymlinkOrEscapeBlocked {
-                        path: prefix.display().to_string(),
-                        reason: "ancestor directory is a symlink".to_owned(),
-                    });
-                }
-                if !meta.is_dir() {
-                    return Err(SshConfigWriterError::SymlinkOrEscapeBlocked {
-                        path: prefix.display().to_string(),
-                        reason: "ancestor path is not a directory".to_owned(),
-                    });
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                // Remaining deeper components do not exist yet; every existing prefix was verified.
-                break;
-            }
-            Err(err) => {
-                return Err(SshConfigWriterError::Io {
-                    operation: "inspect config directory ancestry",
-                    detail: err.to_string(),
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
-fn map_fs_safe_error(error: FsSafeError, path: &Path) -> SshConfigWriterError {
-    match error {
-        FsSafeError::SymlinkBlocked { .. }
-        | FsSafeError::PathEscape { .. }
-        | FsSafeError::PathTraversal { .. }
-        | FsSafeError::AbsolutePathNotAllowed { .. }
-        | FsSafeError::InvalidPath { .. }
-        | FsSafeError::NotARegularFile { .. }
-        | FsSafeError::NotADirectory { .. } => SshConfigWriterError::SymlinkOrEscapeBlocked {
-            path: path.display().to_string(),
-            reason: error.to_string(),
-        },
-        other => SshConfigWriterError::Io {
-            operation: "confined filesystem access",
-            detail: other.to_string(),
-        },
-    }
-}
-
-fn map_private_fs_error(
-    error: &io::Error,
-    operation: &'static str,
-    path: &Path,
-) -> SshConfigWriterError {
-    if error.kind() == io::ErrorKind::InvalidInput
-        || error.kind() == io::ErrorKind::NotADirectory
-        || error.to_string().contains("symlink")
-    {
-        SshConfigWriterError::SymlinkOrEscapeBlocked {
-            path: path.display().to_string(),
-            reason: error.to_string(),
-        }
-    } else {
-        SshConfigWriterError::Io {
-            operation,
-            detail: error.to_string(),
-        }
     }
 }

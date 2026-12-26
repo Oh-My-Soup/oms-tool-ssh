@@ -147,6 +147,9 @@ fn leading_dash_empty_and_invalid_port_values_fail_closed() {
         "~root/.ssh/id_rsa",
         "~/",
         ".",
+        "/tmp/.",
+        "~/.ssh/.",
+        "./.",
         "/tmp/key;id",
         "/tmp/key$(id)",
     ] {
@@ -207,6 +210,9 @@ fn dangerous_directives_percent_tokens_and_control_chars_are_rejected() {
         "PermitLocalCommand",
         "RemoteCommand",
         "KnownHostsCommand",
+        "Match exec",
+        "match  exec",
+        "MatchExec",
     ] {
         assert!(matches!(
             writer.add(SshHostEntry::new(directive, "prod.example.com")),
@@ -261,8 +267,14 @@ fn dangerous_directives_percent_tokens_and_control_chars_are_rejected() {
         Err(SshConfigWriterError::OptionInjectionBlocked(_))
     ));
 
-    // Control characters, NUL, ESC, and Unicode bidirectional overrides.
-    for evil in ["prod\0x", "prod\nline", "prod\x1b[31m", "prod\u{202E}txt"] {
+    // Control characters, NUL, ESC, tab-separated Match Exec, and Unicode bidirectional overrides.
+    for evil in [
+        "prod\0x",
+        "prod\nline",
+        "prod\x1b[31m",
+        "prod\u{202E}txt",
+        "Match\tExec id",
+    ] {
         assert!(matches!(
             writer.add(SshHostEntry::new("prod", "prod.example.com").with_description(evil)),
             Err(SshConfigWriterError::OptionInjectionBlocked(_))
@@ -656,4 +668,149 @@ fn exact_byte_limit_boundary_and_error_conversions_behave_deterministically() {
         }),
         SshError::CapabilityDenied(_)
     ));
+}
+
+#[test]
+fn concurrent_adds_serialize_via_private_lockfile_with_zero_lost_updates() {
+    use std::sync::{Arc, Barrier};
+
+    let temp = TempDir::new().unwrap();
+    let writer = Arc::new(SshHostConfigWriter::in_dir(temp.path()).unwrap());
+    let worker_count = 8usize;
+    let barrier = Arc::new(Barrier::new(worker_count));
+
+    let mut handles = Vec::with_capacity(worker_count);
+    for idx in 0..worker_count {
+        let writer_clone = Arc::clone(&writer);
+        let barrier_clone = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier_clone.wait();
+            let alias = format!("node-{idx:02}");
+            let host = format!("node-{idx:02}.example.com");
+            writer_clone
+                .add(SshHostEntry::new(alias, host).with_user("deploy"))
+                .unwrap();
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    let entries = writer.list().unwrap();
+    assert_eq!(entries.len(), worker_count);
+    for (idx, entry) in entries.iter().enumerate() {
+        assert_eq!(entry.alias, format!("node-{idx:02}"));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let lock_path = temp.path().join(".ssh.json.lock");
+        let lock_mode = fs::symlink_metadata(&lock_path).unwrap().mode() & 0o777;
+        assert_eq!(lock_mode, 0o600, "lockfile must be owner-private 0o600");
+        private::check_private(&lock_path).unwrap();
+    }
+}
+
+#[test]
+fn symlinked_lockfile_padded_fingerprints_and_hostile_nested_json_fail_closed() {
+    let temp = TempDir::new().unwrap();
+    let writer = SshHostConfigWriter::in_dir(temp.path())
+        .unwrap()
+        .with_max_hosts(2)
+        .unwrap();
+
+    // Canonical 43-char unpadded and 44-char single-padded SHA256 fingerprints succeed,
+    // while over-padded / arbitrary `=` stuffing fails closed.
+    let canonical_fp = sample_fingerprint();
+    let single_padded_fp = format!("{canonical_fp}=");
+    assert!(
+        SshHostEntry::new("ok1", "ok1.example.com")
+            .with_host_key_fingerprint(canonical_fp.clone())
+            .validate()
+            .is_ok()
+    );
+    assert!(
+        SshHostEntry::new("ok2", "ok2.example.com")
+            .with_host_key_fingerprint(single_padded_fp)
+            .validate()
+            .is_ok()
+    );
+    for bad_fp in [
+        format!("{canonical_fp}=="),
+        format!("{canonical_fp}{}", "=".repeat(128)),
+        "SHA256:short".to_owned(),
+    ] {
+        assert!(
+            matches!(
+                SshHostEntry::new("badfp", "badfp.example.com")
+                    .with_host_key_fingerprint(bad_fp.clone())
+                    .validate(),
+                Err(SshConfigWriterError::InvalidFingerprint(_))
+            ),
+            "malformed fingerprint `{bad_fp}` must be rejected"
+        );
+    }
+
+    // Streaming parser rejects deeply nested hostile JSON and excessive tag/host counts immediately.
+    let nested_arrays = format!("{{\"hosts\":{}{}}}", "[".repeat(512), "]".repeat(512));
+    fs::write(writer.config_path(), &nested_arrays).unwrap();
+    assert!(matches!(
+        writer.load(),
+        Err(SshConfigWriterError::CorruptConfig { .. })
+    ));
+
+    let nested_unknown = format!(
+        "{{\"hosts\":{{\"prod\":{{\"host\":\"a.example.com\",\"evil\":{}{}}}}}}}",
+        "[".repeat(512),
+        "]".repeat(512)
+    );
+    fs::write(writer.config_path(), &nested_unknown).unwrap();
+    assert!(matches!(
+        writer.load(),
+        Err(SshConfigWriterError::CorruptConfig { .. })
+    ));
+
+    let too_many_tags = format!(
+        "{{\"hosts\":{{\"prod\":{{\"host\":\"a.example.com\",\"tags\":[{}]}}}}}}",
+        (0..=MAX_TAGS_PER_HOST)
+            .map(|idx| format!("\"t{idx}\""))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    fs::write(writer.config_path(), &too_many_tags).unwrap();
+    assert!(matches!(
+        writer.load(),
+        Err(SshConfigWriterError::InvalidMetadata { field: "tags", .. })
+    ));
+
+    let too_many_hosts = r#"{"hosts":{"a":{"host":"a.example.com"},"b":{"host":"b.example.com"},"c":{"host":"c.example.com"}}}"#;
+    fs::write(writer.config_path(), too_many_hosts).unwrap();
+    assert!(matches!(
+        writer.load(),
+        Err(SshConfigWriterError::HostLimitExceeded { limit: 2 })
+    ));
+
+    // Symlinked sibling lockfile must fail closed on both load and mutation.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let link_dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let outside_file = outside.path().join("target.lock");
+        fs::write(&outside_file, "untouched").unwrap();
+        symlink(&outside_file, link_dir.path().join(".ssh.json.lock")).unwrap();
+
+        let locked_writer = SshHostConfigWriter::in_dir(link_dir.path()).unwrap();
+        assert!(matches!(
+            locked_writer.load(),
+            Err(SshConfigWriterError::SymlinkOrEscapeBlocked { .. })
+        ));
+        assert!(matches!(
+            locked_writer.add(SshHostEntry::new("prod", "prod.example.com")),
+            Err(SshConfigWriterError::SymlinkOrEscapeBlocked { .. })
+        ));
+        assert_eq!(fs::read_to_string(&outside_file).unwrap(), "untouched");
+    }
 }
