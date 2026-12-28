@@ -680,28 +680,10 @@ mod tests {
                 fs::symlink_metadata(&askpass.program).unwrap().mode() & 0o777,
                 0o700
             );
-            // Parallel Linux tests can hit transient ETXTBSY (`rust-lang/rust#114554`) when
-            // another test thread forks while `materialize_password` holds `askpass.program` open
-            // for writing.
-            let output = {
-                let mut remaining_retries = 10u32;
-                loop {
-                    match std::process::Command::new(&askpass.program)
-                        .env(ASKPASS_SECRET_FILE_ENV, &askpass.secret_file)
-                        .output()
-                    {
-                        Err(err)
-                            if err.kind() == std::io::ErrorKind::ExecutableFileBusy
-                                && remaining_retries > 0 =>
-                        {
-                            remaining_retries -= 1;
-                            std::thread::sleep(std::time::Duration::from_millis(15));
-                        }
-                        result => break result,
-                    }
-                }
-            }
-            .expect("run askpass helper");
+            let output = std::process::Command::new(&askpass.program)
+                .env(ASKPASS_SECRET_FILE_ENV, &askpass.secret_file)
+                .output()
+                .expect("run askpass helper on first attempt without ETXTBSY");
             assert!(output.status.success(), "{output:?}");
             assert_eq!(
                 String::from_utf8(output.stdout).unwrap(),
@@ -712,5 +694,90 @@ mod tests {
         assert!(!askpass.secret_file.exists());
         assert!(!askpass.program.exists());
         assert!(!pw_dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn materialized_askpass_helper_executes_on_first_attempt_under_concurrent_forks() {
+        use std::{
+            process::{Command, Stdio},
+            sync::{
+                Barrier,
+                atomic::{AtomicBool, Ordering},
+            },
+            thread,
+        };
+
+        const WORKER_COUNT: usize = 4;
+        const FORK_STORM_THREADS: usize = 2;
+        const ITERATIONS_PER_WORKER: usize = 12;
+
+        let barrier = Arc::new(Barrier::new(WORKER_COUNT + FORK_STORM_THREADS));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let mut fork_handles = Vec::with_capacity(FORK_STORM_THREADS);
+        for _ in 0..FORK_STORM_THREADS {
+            let start = Arc::clone(&barrier);
+            let done = Arc::clone(&stop);
+            fork_handles.push(thread::spawn(move || {
+                start.wait();
+                while !done.load(Ordering::Acquire) {
+                    let status = Command::new("/bin/sh")
+                        .env_clear()
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .args(["-c", "true"])
+                        .status()
+                        .expect("spawn concurrent /bin/sh fork-storm child");
+                    assert!(status.success(), "fork-storm child failed: {status}");
+                }
+            }));
+        }
+
+        let mut worker_handles = Vec::with_capacity(WORKER_COUNT);
+        for worker_idx in 0..WORKER_COUNT {
+            let start = Arc::clone(&barrier);
+            worker_handles.push(thread::spawn(move || {
+                start.wait();
+                for iter in 0..ITERATIONS_PER_WORKER {
+                    let expected = format!("p@ss-{worker_idx}-{iter} 'quoted' \\slash");
+                    let password = BrokeredPassword::new(expected.clone()).expect("valid password");
+                    let guard = EphemeralCredentialGuard::materialize_password(&password)
+                        .expect("materialize password helper");
+                    let askpass = guard.askpass_config().expect("askpass config");
+                    let pw_dir = guard.private_dir().to_path_buf();
+
+                    // First-attempt execution must succeed deterministically with zero retries
+                    // even while sibling threads fork continuously (no Linux ETXTBSY).
+                    let output = Command::new(&askpass.program)
+                        .env(ASKPASS_SECRET_FILE_ENV, &askpass.secret_file)
+                        .output()
+                        .unwrap_or_else(|err| {
+                            panic!(
+                                "first-attempt askpass execution failed on worker {worker_idx} iter {iter}: {err}"
+                            )
+                        });
+                    assert!(output.status.success(), "{output:?}");
+                    assert_eq!(
+                        String::from_utf8(output.stdout).unwrap(),
+                        format!("{expected}\n")
+                    );
+
+                    drop(guard);
+                    assert!(!askpass.program.exists());
+                    assert!(!askpass.secret_file.exists());
+                    assert!(!pw_dir.exists());
+                }
+            }));
+        }
+
+        for handle in worker_handles {
+            handle.join().expect("askpass worker thread panicked");
+        }
+        stop.store(true, Ordering::Release);
+        for handle in fork_handles {
+            handle.join().expect("fork-storm thread panicked");
+        }
     }
 }

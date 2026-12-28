@@ -4,6 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(windows)]
+use std::path::Path;
 use std::{fs, path::PathBuf, sync::Arc};
 
 use oms_contracts::{
@@ -80,12 +82,13 @@ async fn ssh_tool_enforces_identity_known_hosts_fingerprint_strict_mode_and_comp
     let key_prod = PresentedHostKey::ed25519_from_raw_32([0x51; 32]);
     let key_rotated = PresentedHostKey::ed25519_from_raw_32([0x52; 32]);
     let custom_kh_path = cfg_dir.join("prod_known_hosts");
-    fs::write(
+    private::replace_file(
         &custom_kh_path,
         format!(
             "{}\n",
             key_prod.to_known_hosts_line("prod.example.com", 2222)
-        ),
+        )
+        .as_bytes(),
     )
     .unwrap();
 
@@ -231,13 +234,14 @@ async fn ssh_tool_enforces_identity_known_hosts_fingerprint_strict_mode_and_comp
 
     // 5. Rotating the server's host key fails closed with HostKeyMismatch EVEN IF the rotated key
     //    is added to `prod_known_hosts` (pinned fingerprint enforces exact key match!).
-    fs::write(
+    private::replace_file(
         &custom_kh_path,
         format!(
             "{}\n{}\n",
             key_prod.to_known_hosts_line("prod.example.com", 2222),
             key_rotated.to_known_hosts_line("prod.example.com", 2222),
-        ),
+        )
+        .as_bytes(),
     )
     .unwrap();
     mock.rotate_host_key("prod.example.com", 2222, key_rotated);
@@ -252,12 +256,13 @@ async fn ssh_tool_enforces_identity_known_hosts_fingerprint_strict_mode_and_comp
     // 6. `@revoked` entry in `prod_known_hosts` fails closed even when the presented key matches
     //    `host_key_fingerprint`!
     mock.rotate_host_key("prod.example.com", 2222, key_prod.clone());
-    fs::write(
+    private::replace_file(
         &custom_kh_path,
         format!(
             "@revoked {}\n",
             key_prod.to_known_hosts_line("prod.example.com", 2222)
-        ),
+        )
+        .as_bytes(),
     )
     .unwrap();
     let revoked_err = execute_tool(&tool, connect_args.clone(), caps.clone())
@@ -286,9 +291,9 @@ async fn ssh_json_strict_mode_custom_known_hosts_missing_broker_and_proxy_jump_s
 
     let key_api = PresentedHostKey::ed25519_from_raw_32([0x61; 32]);
     let custom_kh = cfg_dir.join("api_known_hosts");
-    fs::write(
+    private::replace_file(
         &custom_kh,
-        format!("{}\n", key_api.to_known_hosts_line("api.example.com", 22)),
+        format!("{}\n", key_api.to_known_hosts_line("api.example.com", 22)).as_bytes(),
     )
     .unwrap();
 
@@ -338,9 +343,9 @@ async fn ssh_json_strict_mode_custom_known_hosts_missing_broker_and_proxy_jump_s
     {
         use std::os::unix::fs::symlink;
         let real_kh = cfg_dir.join("real_known_hosts");
-        fs::write(
+        private::replace_file(
             &real_kh,
-            format!("{}\n", key_api.to_known_hosts_line("api.example.com", 22)),
+            format!("{}\n", key_api.to_known_hosts_line("api.example.com", 22)).as_bytes(),
         )
         .unwrap();
         symlink(&real_kh, &custom_kh).unwrap();
@@ -356,9 +361,9 @@ async fn ssh_json_strict_mode_custom_known_hosts_missing_broker_and_proxy_jump_s
 
     // Restoring `custom_kh` and configuring an `identity_file` on a brokerless OpenSSH transport
     // must fail closed rather than silently downgrading to Agent auth.
-    fs::write(
+    private::replace_file(
         &custom_kh,
-        format!("{}\n", key_api.to_known_hosts_line("api.example.com", 22)),
+        format!("{}\n", key_api.to_known_hosts_line("api.example.com", 22)).as_bytes(),
     )
     .unwrap();
     writer
@@ -428,5 +433,327 @@ async fn ssh_json_strict_mode_custom_known_hosts_missing_broker_and_proxy_jump_s
     assert!(
         matches!(jump_err, SdkError::CapabilityDenied(_)),
         "pinned fingerprint must fail closed when transport skips host-key fetch, got {jump_err:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ssh_tool_rejects_unix_hostile_known_hosts_permissions_hardlinks_and_writable_parents() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let temp = TempDir::new().unwrap();
+    let cfg_dir = private_root(&temp, "ssh-cfg");
+    let trust_dir = private_root(&temp, "trust-dir");
+    let writer = SshHostConfigWriter::in_dir(&cfg_dir).unwrap();
+
+    let key = PresentedHostKey::ed25519_from_raw_32([0x81; 32]);
+    let kh_path = trust_dir.join("host_known_hosts");
+    private::replace_file(
+        &kh_path,
+        format!("{}\n", key.to_known_hosts_line("strict.example.com", 22)).as_bytes(),
+    )
+    .unwrap();
+
+    writer
+        .add(
+            SshHostEntry::new("strict-host", "strict.example.com")
+                .with_user("ops")
+                .with_known_hosts_path(kh_path.to_str().unwrap())
+                .with_strict_host_key_mode(StrictHostKeyMode::Strict),
+        )
+        .unwrap();
+
+    let mock = MockSshTransport::new();
+    mock.register_host(
+        "strict.example.com",
+        22,
+        key.clone(),
+        SshHostInfo::linux_bash(),
+    );
+    let tool = SshTool::new(
+        SshToolConfig::new(temp.path())
+            .with_ssh_hosts_config_writer(writer.clone())
+            .with_transport(Arc::new(mock)),
+    );
+    let connect_args = json!({ "op": "connect", "host": "strict-host", "name": "strict-host" });
+    let caps = tool.invocation_capabilities(&connect_args).unwrap();
+
+    // 1. Loose file permissions (group/world readable or writable) fail closed on connect.
+    for loose_mode in [0o640, 0o644, 0o660, 0o666] {
+        fs::set_permissions(&kh_path, fs::Permissions::from_mode(loose_mode)).unwrap();
+        let err = execute_tool(&tool, connect_args.clone(), caps.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "known_hosts mode {loose_mode:#05o} must be denied, got {err:?}"
+        );
+    }
+    fs::set_permissions(&kh_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // 2. Hard-linked known_hosts file (nlink == 2) fails closed on connect.
+    let hardlink_alias = trust_dir.join("host_known_hosts.alias");
+    fs::hard_link(&kh_path, &hardlink_alias).unwrap();
+    let hardlink_err = execute_tool(&tool, connect_args.clone(), caps.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(hardlink_err, SdkError::CapabilityDenied(_)),
+        "hard-linked known_hosts must be denied, got {hardlink_err:?}"
+    );
+    fs::remove_file(&hardlink_alias).unwrap();
+
+    // 3. Loose/writable parent directory fails closed even while known_hosts itself is 0600.
+    for loose_dir_mode in [0o755, 0o750, 0o770, 0o775, 0o777] {
+        fs::set_permissions(&trust_dir, fs::Permissions::from_mode(loose_dir_mode)).unwrap();
+        let err = execute_tool(&tool, connect_args.clone(), caps.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "parent mode {loose_dir_mode:#05o} must be denied, got {err:?}"
+        );
+    }
+    fs::set_permissions(&trust_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // 4. Valid private trust store connects cleanly, and weakening it mid-session fails closed on
+    //    subsequent `exec` and `forward` calls.
+    execute_tool(&tool, connect_args.clone(), caps.clone())
+        .await
+        .unwrap();
+    fs::set_permissions(&kh_path, fs::Permissions::from_mode(0o644)).unwrap();
+    let exec_err = execute_tool(
+        &tool,
+        json!({ "op": "exec", "name": "strict-host", "command": "id" }),
+        caps.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(exec_err, SdkError::CapabilityDenied(_)),
+        "weakened known_hosts mid-session must deny exec, got {exec_err:?}"
+    );
+    let fwd_err = execute_tool(
+        &tool,
+        json!({ "op": "forward", "name": "strict-host", "forward": "D:1091" }),
+        caps.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(fwd_err, SdkError::CapabilityDenied(_)),
+        "weakened known_hosts mid-session must deny forward, got {fwd_err:?}"
+    );
+    fs::set_permissions(&kh_path, fs::Permissions::from_mode(0o600)).unwrap();
+    execute_tool(
+        &tool,
+        json!({ "op": "disconnect", "name": "strict-host" }),
+        vec![],
+    )
+    .await
+    .unwrap();
+
+    // 5. Non-sticky world-writable ancestor directory fails closed even with 0700 child + 0600 file.
+    let open_ancestor = temp.path().join("open-ancestor");
+    fs::create_dir(&open_ancestor).unwrap();
+    fs::set_permissions(&open_ancestor, fs::Permissions::from_mode(0o777)).unwrap();
+    let private_child = open_ancestor.join("private-child");
+    private::create_dir_all(&private_child).unwrap();
+    let nested_kh = private_child.join("nested_known_hosts");
+    private::replace_file(
+        &nested_kh,
+        format!("{}\n", key.to_known_hosts_line("strict.example.com", 22)).as_bytes(),
+    )
+    .unwrap();
+    writer
+        .add(
+            SshHostEntry::new("ancestor-host", "strict.example.com")
+                .with_known_hosts_path(nested_kh.to_str().unwrap())
+                .with_strict_host_key_mode(StrictHostKeyMode::Strict),
+        )
+        .unwrap();
+    let ancestor_args =
+        json!({ "op": "connect", "host": "ancestor-host", "name": "ancestor-host" });
+    let ancestor_caps = tool.invocation_capabilities(&ancestor_args).unwrap();
+    let ancestor_err = execute_tool(&tool, ancestor_args, ancestor_caps)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(ancestor_err, SdkError::CapabilityDenied(_)),
+        "world-writable non-sticky ancestor must be denied, got {ancestor_err:?}"
+    );
+    fs::set_permissions(&open_ancestor, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // 6. Symlinked parent directory fails closed on connect.
+    let linked_trust_dir = temp.path().join("linked-trust-dir");
+    symlink(&trust_dir, &linked_trust_dir).unwrap();
+    let linked_kh = linked_trust_dir.join("host_known_hosts");
+    writer
+        .add(
+            SshHostEntry::new("linked-parent-host", "strict.example.com")
+                .with_known_hosts_path(linked_kh.to_str().unwrap())
+                .with_strict_host_key_mode(StrictHostKeyMode::Strict),
+        )
+        .unwrap();
+    let link_args =
+        json!({ "op": "connect", "host": "linked-parent-host", "name": "linked-parent-host" });
+    let link_caps = tool.invocation_capabilities(&link_args).unwrap();
+    let link_err = execute_tool(&tool, link_args, link_caps).await.unwrap_err();
+    assert!(
+        matches!(link_err, SdkError::CapabilityDenied(_)),
+        "symlinked parent directory must be denied, got {link_err:?}"
+    );
+}
+
+#[cfg(windows)]
+fn is_wine() -> bool {
+    Path::new(r"C:\windows\system32\winecfg.exe").exists()
+}
+
+#[cfg(windows)]
+fn create_windows_junction(target: &Path, link: &Path) {
+    let output = std::process::Command::new("cmd")
+        .args(["/d", "/c", "mklink", "/j"])
+        .args([link, target])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "mklink /j failed: {output:?}");
+}
+
+#[cfg(windows)]
+fn grant_windows_everyone_access(path: &Path, permission: &str) {
+    let grant_spec = format!("*S-1-1-0:{permission}");
+    let output = std::process::Command::new("icacls")
+        .arg(path)
+        .args(["/grant", &grant_spec])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "icacls failed: {output:?}");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn ssh_tool_rejects_windows_hostile_known_hosts_acls_writable_parents_and_junctions() {
+    if is_wine() {
+        return;
+    }
+
+    let temp = TempDir::new().unwrap();
+    let cfg_dir = private_root(&temp, "win-ssh-cfg");
+    let trust_dir = private_root(&temp, "win-trust-dir");
+    let writer = SshHostConfigWriter::in_dir(&cfg_dir).unwrap();
+
+    let key = PresentedHostKey::ed25519_from_raw_32([0x82; 32]);
+    let kh_path = trust_dir.join("host_known_hosts");
+    private::replace_file(
+        &kh_path,
+        format!("{}\n", key.to_known_hosts_line("win.example.com", 22)).as_bytes(),
+    )
+    .unwrap();
+
+    writer
+        .add(
+            SshHostEntry::new("win-strict", "win.example.com")
+                .with_user("ops")
+                .with_known_hosts_path(kh_path.to_str().unwrap())
+                .with_strict_host_key_mode(StrictHostKeyMode::Strict),
+        )
+        .unwrap();
+
+    let mock = MockSshTransport::new();
+    mock.register_host(
+        "win.example.com",
+        22,
+        key,
+        SshHostInfo::windows_compat_bash(),
+    );
+    let tool = SshTool::new(
+        SshToolConfig::new(temp.path())
+            .with_ssh_hosts_config_writer(writer.clone())
+            .with_transport(Arc::new(mock)),
+    );
+    let connect_args = json!({ "op": "connect", "host": "win-strict", "name": "win-strict" });
+    let caps = tool.invocation_capabilities(&connect_args).unwrap();
+
+    // 1. Hostile Everyone Read / Full Control ACL on known_hosts file fails closed.
+    for perm in ["R", "F"] {
+        grant_windows_everyone_access(&kh_path, perm);
+        let err = execute_tool(&tool, connect_args.clone(), caps.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "Everyone:{perm} on known_hosts must be denied, got {err:?}"
+        );
+        private::restrict_existing(&kh_path).unwrap();
+    }
+
+    // 2. Hostile Everyone Read / Full Control ACL on parent directory fails closed.
+    for perm in ["R", "(OI)(CI)F"] {
+        grant_windows_everyone_access(&trust_dir, perm);
+        let err = execute_tool(&tool, connect_args.clone(), caps.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "Everyone:{perm} on parent dir must be denied, got {err:?}"
+        );
+        private::restrict_existing(&trust_dir).unwrap();
+        private::restrict_existing(&kh_path).unwrap();
+    }
+
+    // 3. Restored private ACL connects cleanly, and weakening ACL mid-session denies exec/forward.
+    execute_tool(&tool, connect_args, caps.clone())
+        .await
+        .unwrap();
+    grant_windows_everyone_access(&kh_path, "R");
+    let exec_err = execute_tool(
+        &tool,
+        json!({ "op": "exec", "name": "win-strict", "command": "whoami" }),
+        caps.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(exec_err, SdkError::CapabilityDenied(_)),
+        "weakened known_hosts ACL mid-session must deny exec, got {exec_err:?}"
+    );
+    let fwd_err = execute_tool(
+        &tool,
+        json!({ "op": "forward", "name": "win-strict", "forward": "D:1092" }),
+        caps,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(fwd_err, SdkError::CapabilityDenied(_)),
+        "weakened known_hosts ACL mid-session must deny forward, got {fwd_err:?}"
+    );
+    private::restrict_existing(&kh_path).unwrap();
+    execute_tool(
+        &tool,
+        json!({ "op": "disconnect", "name": "win-strict" }),
+        vec![],
+    )
+    .await
+    .unwrap();
+
+    // 4. Junction parent directory fails closed.
+    let junction_dir = temp.path().join("win-trust-junction");
+    create_windows_junction(&trust_dir, &junction_dir);
+    let junction_kh = junction_dir.join("host_known_hosts");
+    writer
+        .add(
+            SshHostEntry::new("win-junction", "win.example.com")
+                .with_known_hosts_path(junction_kh.to_str().unwrap())
+                .with_strict_host_key_mode(StrictHostKeyMode::Strict),
+        )
+        .unwrap();
+    let junc_args = json!({ "op": "connect", "host": "win-junction", "name": "win-junction" });
+    let junc_caps = tool.invocation_capabilities(&junc_args).unwrap();
+    let junc_err = execute_tool(&tool, junc_args, junc_caps).await.unwrap_err();
+    assert!(
+        matches!(junc_err, SdkError::CapabilityDenied(_)),
+        "junction parent dir must be denied, got {junc_err:?}"
     );
 }

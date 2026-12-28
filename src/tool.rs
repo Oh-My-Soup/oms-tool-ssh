@@ -7,13 +7,13 @@ mod config;
 mod exec;
 mod forwards;
 mod input;
+mod known_hosts_loader;
 mod lifecycle;
 mod sessions;
 
 use std::{
     collections::BTreeMap,
     fmt, fs, io,
-    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -23,7 +23,6 @@ use oms_contracts::{
     RedirectPolicy, ResourceHandleId, SchedulingClass, SecretHandleId, SpeculationClass,
     ToolDescriptor, ToolInvocation, ToolOutput,
 };
-use oms_platform_fs_safe::{ConfinedRoot, FsSafeError};
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 
 pub use self::{
@@ -35,6 +34,7 @@ pub use self::{
 };
 use self::{
     input::{SshToolInput, collect_requested_forwards, parse_input, validate_opaque_secret_handle},
+    known_hosts_loader::load_confined_known_hosts,
     lifecycle::SessionState,
 };
 use crate::{
@@ -48,7 +48,6 @@ use crate::{
         validate_session_name, validate_ssh_host, validate_ssh_user,
         verify_network_connect_capability, verify_secret_use_capability,
     },
-    ssh_config::MAX_SSH_CONFIG_BYTES,
     uri::resolve_ssh_uri,
 };
 
@@ -482,92 +481,6 @@ impl SshTool {
             host_key_policy: None,
             compat: None,
         }))
-    }
-}
-
-fn load_confined_known_hosts(raw_path: &str) -> Result<KnownHostsStore, SshError> {
-    validate_no_control_chars(raw_path, "known_hosts_path")?;
-    let resolved_path = if let Some(tail) = raw_path.strip_prefix("~/") {
-        let home = oms_platform_user::home_dir().ok_or_else(|| {
-            SshError::InvalidArgument(
-                "cannot resolve `~/` in ssh.json `known_hosts_path`: home directory unavailable"
-                    .to_owned(),
-            )
-        })?;
-        home.join(tail)
-    } else {
-        PathBuf::from(raw_path)
-    };
-    if resolved_path
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
-    {
-        return Err(SshError::CapabilityDenied(format!(
-            "parent traversal is forbidden in ssh.json `known_hosts_path` `{raw_path}`"
-        )));
-    }
-    let file_name = resolved_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| {
-            SshError::InvalidArgument(format!(
-                "ssh.json `known_hosts_path` `{raw_path}` must end with a UTF-8 filename"
-            ))
-        })?;
-    let parent_dir = match resolved_path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    let mut prefix = PathBuf::new();
-    for component in parent_dir.components() {
-        prefix.push(component.as_os_str());
-        if matches!(component, Component::RootDir | Component::Prefix(_)) {
-            continue;
-        }
-        if cfg!(target_os = "macos") && matches!(prefix.to_str(), Some("/tmp" | "/var" | "/etc")) {
-            continue;
-        }
-        if let Ok(meta) = fs::symlink_metadata(&prefix) {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(SshError::CapabilityDenied(format!(
-                    "refused unsafe symlink or non-directory ancestor in ssh.json `known_hosts_path` `{raw_path}`"
-                )));
-            }
-        }
-    }
-    let root =
-        ConfinedRoot::open(parent_dir).map_err(|err| map_known_hosts_fs_error(err, raw_path))?;
-    let bounded = root
-        .read_file_bounded(file_name, MAX_SSH_CONFIG_BYTES)
-        .map_err(|err| map_known_hosts_fs_error(err, raw_path))?;
-    if bounded.truncated || bounded.bytes.len() > MAX_SSH_CONFIG_BYTES {
-        return Err(SshError::InvalidArgument(format!(
-            "ssh.json `known_hosts_path` `{raw_path}` exceeds {MAX_SSH_CONFIG_BYTES} byte limit"
-        )));
-    }
-    let content = String::from_utf8(bounded.bytes).map_err(|err| {
-        SshError::InvalidArgument(format!(
-            "ssh.json `known_hosts_path` `{raw_path}` is not valid UTF-8: {err}"
-        ))
-    })?;
-    KnownHostsStore::parse_user_known_hosts(&content)
-}
-
-fn map_known_hosts_fs_error(error: FsSafeError, raw_path: &str) -> SshError {
-    match error {
-        FsSafeError::SymlinkBlocked { .. }
-        | FsSafeError::PathEscape { .. }
-        | FsSafeError::PathTraversal { .. }
-        | FsSafeError::NotARegularFile { .. }
-        | FsSafeError::NotADirectory { .. } => SshError::CapabilityDenied(format!(
-            "refused unsafe ssh.json `known_hosts_path` `{raw_path}`: {error}"
-        )),
-        FsSafeError::NotFound { .. } => SshError::Transport(format!(
-            "configured ssh.json `known_hosts_path` `{raw_path}` does not exist"
-        )),
-        other => SshError::Transport(format!(
-            "cannot read ssh.json `known_hosts_path` `{raw_path}`: {other}"
-        )),
     }
 }
 
