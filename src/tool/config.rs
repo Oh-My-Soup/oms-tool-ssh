@@ -7,6 +7,7 @@ use std::{
 };
 
 use crate::{
+    config_writer::{SshHostConfigFile, SshHostConfigWriter},
     control_master::{ControlMasterConfig, ControlMasterManager},
     credential_broker::SshCredentialBroker,
     error::SshError,
@@ -46,6 +47,10 @@ pub struct SshToolConfig {
     pub allowed_hosts: Option<Vec<String>>,
     /// Optional parsed `~/.ssh/config` host alias definitions.
     pub ssh_config: Option<Arc<SshConfigFile>>,
+    /// Optional static validated `ssh.json` host definitions.
+    pub ssh_hosts_config: Option<Arc<SshHostConfigFile>>,
+    /// Optional live-reloaded hardened `ssh.json` writer consumed on each `connect` and `list`.
+    pub ssh_hosts_config_writer: Option<Arc<SshHostConfigWriter>>,
     /// Pluggable SSH client transport (confined OpenSSH binary or deterministic mock transport).
     pub transport: Arc<dyn SshTransport>,
     /// Port-forward security policy (loopback-only & non-privileged ports `>= 1024` by default).
@@ -70,6 +75,10 @@ impl fmt::Debug for SshToolConfig {
             .field("workspace_dir", &self.workspace_dir)
             .field("known_hosts_empty", &self.known_hosts.is_empty())
             .field("has_ssh_config", &self.ssh_config.is_some())
+            .field(
+                "has_ssh_hosts_config",
+                &(self.ssh_hosts_config.is_some() || self.ssh_hosts_config_writer.is_some()),
+            )
             .field("forward_policy", &self.forward_policy)
             .field(
                 "enforce_network_capabilities",
@@ -100,6 +109,8 @@ impl SshToolConfig {
             known_hosts_file: None,
             allowed_hosts: None,
             ssh_config: None,
+            ssh_hosts_config: None,
+            ssh_hosts_config_writer: None,
             transport,
             forward_policy: PortForwardPolicy::default(),
             enforce_network_capabilities: true,
@@ -218,6 +229,31 @@ impl SshToolConfig {
     pub fn with_ssh_config(mut self, cfg: SshConfigFile) -> Self {
         self.ssh_config = Some(Arc::new(cfg));
         self
+    }
+
+    /// Attach a static validated `ssh.json` host configuration consumed by `connect` and `list`.
+    pub fn with_ssh_hosts_config(mut self, cfg: SshHostConfigFile) -> Self {
+        self.ssh_hosts_config = Some(Arc::new(cfg));
+        self
+    }
+
+    /// Attach a hardened [`SshHostConfigWriter`] so `ssh.json` is reloaded on every `connect` and
+    /// `list` with full confinement, permission, and fail-closed validation.
+    pub fn with_ssh_hosts_config_writer(mut self, writer: SshHostConfigWriter) -> Self {
+        self.ssh_hosts_config_writer = Some(Arc::new(writer));
+        self
+    }
+
+    /// Load and attach an `ssh.json` file at `path` via [`SshHostConfigWriter`], validating it
+    /// immediately and reloading it on subsequent `connect` and `list` calls.
+    pub fn with_ssh_hosts_config_file(
+        mut self,
+        path: impl Into<PathBuf>,
+    ) -> Result<Self, SshError> {
+        let writer = SshHostConfigWriter::new(path)?;
+        let _loaded = writer.load()?;
+        self.ssh_hosts_config_writer = Some(Arc::new(writer));
+        Ok(self)
     }
 
     pub fn with_transport(mut self, transport: Arc<dyn SshTransport>) -> Self {

@@ -14,8 +14,11 @@ use crate::{
     security::{validate_no_control_chars, validate_ssh_host, validate_ssh_user},
 };
 
-/// Dangerous OpenSSH directive substrings normalized to lowercase ASCII without `_` or `-`.
-const FORBIDDEN_DIRECTIVES: &[&str] = &[
+/// Dangerous OpenSSH directive keys normalized to lowercase ASCII without `_`, `-`, or spaces.
+///
+/// Checked strictly against structured JSON keys (top-level and host-entry keys), never by
+/// substring-scanning ordinary hostnames, paths, descriptions, or tags.
+const FORBIDDEN_DIRECTIVE_KEYS: &[&str] = &[
     "proxycommand",
     "localcommand",
     "permitlocalcommand",
@@ -24,6 +27,8 @@ const FORBIDDEN_DIRECTIVES: &[&str] = &[
     "pkcs11provider",
     "securitykeyprovider",
     "matchexec",
+    "match",
+    "include",
 ];
 
 /// Field keys indicating plaintext credentials or secret material that must never be stored.
@@ -59,7 +64,6 @@ pub fn validate_host_alias(raw: &str) -> Result<(), SshConfigWriterError> {
             "host alias `{raw}` must not start with `-`"
         )));
     }
-    reject_dangerous_directives(raw, "SSH host alias")?;
     if raw.contains('%') {
         return Err(SshConfigWriterError::OptionInjectionBlocked(format!(
             "host alias `{raw}` must not contain OpenSSH `%` tokens"
@@ -112,7 +116,6 @@ pub(super) fn validate_host_address(raw: &str) -> Result<(), SshConfigWriterErro
             "hostname `{raw}` must not start with `-`"
         )));
     }
-    reject_dangerous_directives(raw, "SSH host")?;
     if raw.contains('%') {
         return Err(SshConfigWriterError::OptionInjectionBlocked(format!(
             "hostname `{raw}` must not contain OpenSSH `%` tokens"
@@ -145,7 +148,6 @@ pub(super) fn validate_username_field(raw: &str) -> Result<(), SshConfigWriterEr
             "username `{raw}` must not start with `-`"
         )));
     }
-    reject_dangerous_directives(raw, "SSH username")?;
     if raw.contains('%') {
         return Err(SshConfigWriterError::OptionInjectionBlocked(format!(
             "username `{raw}` must not contain OpenSSH `%` tokens"
@@ -181,7 +183,6 @@ pub(super) fn validate_config_path_field(
             "`{field}` must not start with `-`"
         )));
     }
-    reject_dangerous_directives(raw, field)?;
     if raw.chars().any(char::is_whitespace) {
         return Err(SshConfigWriterError::OptionInjectionBlocked(format!(
             "`{field}` must not contain whitespace"
@@ -244,6 +245,11 @@ pub(super) fn validate_config_path_field(
 }
 
 pub(super) fn validate_sha256_fingerprint(raw: &str) -> Result<(), SshConfigWriterError> {
+    let _canonical = canonicalize_sha256_fingerprint(raw)?;
+    Ok(())
+}
+
+pub(super) fn canonicalize_sha256_fingerprint(raw: &str) -> Result<String, SshConfigWriterError> {
     const MAX_FINGERPRINT_LEN: usize = "SHA256:".len() + 44;
 
     if raw.is_empty() {
@@ -264,7 +270,6 @@ pub(super) fn validate_sha256_fingerprint(raw: &str) -> Result<(), SshConfigWrit
             "host_key_fingerprint contains forbidden characters".to_owned(),
         ));
     }
-    reject_dangerous_directives(raw, "host_key_fingerprint")?;
     let Some(encoded) = raw.strip_prefix("SHA256:") else {
         return Err(SshConfigWriterError::InvalidFingerprint(
             "host_key_fingerprint must start with `SHA256:`".to_owned(),
@@ -302,7 +307,10 @@ pub(super) fn validate_sha256_fingerprint(raw: &str) -> Result<(), SshConfigWrit
             "SHA256 host_key_fingerprint must decode to exactly 32 bytes".to_owned(),
         ));
     }
-    Ok(())
+    Ok(format!(
+        "SHA256:{}",
+        base64::engine::general_purpose::STANDARD_NO_PAD.encode(decoded)
+    ))
 }
 
 pub(super) fn validate_description_field(raw: &str) -> Result<(), SshConfigWriterError> {
@@ -315,7 +323,6 @@ pub(super) fn validate_description_field(raw: &str) -> Result<(), SshConfigWrite
     reject_raw_credential_text(raw, "description")?;
     validate_no_control_chars(raw, "description")
         .map_err(|err| SshConfigWriterError::OptionInjectionBlocked(err.to_string()))?;
-    reject_dangerous_directives(raw, "description")?;
     if contains_openssh_percent_token(raw) {
         return Err(SshConfigWriterError::OptionInjectionBlocked(
             "description must not contain OpenSSH `%` expansion tokens".to_owned(),
@@ -353,7 +360,6 @@ pub(super) fn validate_tags_field(tags: &[String]) -> Result<(), SshConfigWriter
         }
         validate_no_control_chars(tag, "tag")
             .map_err(|err| SshConfigWriterError::OptionInjectionBlocked(err.to_string()))?;
-        reject_dangerous_directives(tag, "tag")?;
         reject_raw_credential_text(tag, "tag")?;
         if tag.starts_with('-') || tag.contains('%') || tag.chars().any(char::is_whitespace) {
             return Err(SshConfigWriterError::OptionInjectionBlocked(format!(
@@ -389,17 +395,14 @@ pub(super) fn normalize_identifier_ascii(raw: &str) -> String {
 }
 
 pub(super) fn reject_dangerous_directives(
-    raw: &str,
+    structured_key: &str,
     field: &str,
 ) -> Result<(), SshConfigWriterError> {
-    let lower = raw.to_ascii_lowercase();
-    let compact = normalize_identifier_ascii(raw);
-    for forbidden in FORBIDDEN_DIRECTIVES {
-        if lower.contains(forbidden) || compact.contains(forbidden) {
-            return Err(SshConfigWriterError::DangerousDirectiveRejected(format!(
-                "`{field}` contains forbidden SSH directive `{forbidden}`"
-            )));
-        }
+    let compact = normalize_identifier_ascii(structured_key);
+    if FORBIDDEN_DIRECTIVE_KEYS.contains(&compact.as_str()) {
+        return Err(SshConfigWriterError::DangerousDirectiveRejected(format!(
+            "`{field}` contains forbidden SSH directive `{compact}`"
+        )));
     }
     Ok(())
 }

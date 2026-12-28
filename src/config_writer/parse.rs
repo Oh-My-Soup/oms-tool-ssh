@@ -13,10 +13,7 @@ use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 
 use super::{
     MAX_TAGS_PER_HOST, SshConfigWriterError, SshHostConfigFile, SshHostEntry, StrictHostKeyMode,
-    validation::{
-        is_forbidden_credential_key, normalize_identifier_ascii, reject_dangerous_directives,
-        validate_host_alias,
-    },
+    validation::{is_forbidden_credential_key, reject_dangerous_directives, validate_host_alias},
 };
 
 pub(super) fn parse_and_validate_document(
@@ -58,14 +55,7 @@ fn fail_domain<ErrTy: de::Error>(
 }
 
 fn reject_dangerous_key(key: &str, field: &str) -> Result<(), SshConfigWriterError> {
-    reject_dangerous_directives(key, field)?;
-    let compact = normalize_identifier_ascii(key);
-    if matches!(compact.as_str(), "match" | "include") {
-        return Err(SshConfigWriterError::DangerousDirectiveRejected(format!(
-            "`{field}` contains forbidden SSH directive `{compact}`"
-        )));
-    }
-    Ok(())
+    reject_dangerous_directives(key, field)
 }
 
 struct RootDocumentSeed<'err> {
@@ -130,6 +120,15 @@ impl<'de> Visitor<'de> for RootDocumentSeed<'_> {
                 self.error,
                 SshConfigWriterError::CorruptConfig {
                     reason: format!("unknown top-level key `{key}` in ssh.json"),
+                },
+            ));
+        }
+
+        if !saw_hosts {
+            return Err(fail_domain(
+                self.error,
+                SshConfigWriterError::CorruptConfig {
+                    reason: "ssh.json root object must contain a `hosts` map".to_owned(),
                 },
             ));
         }

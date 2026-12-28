@@ -2,32 +2,27 @@
 //! symlink/traversal confinement, bounded reads, cross-thread/process exclusive locking,
 //! private atomic `0o600` persistence, and strict credential / option-injection rejection.
 
+#[cfg(test)]
+mod confinement_tests;
 mod parse;
 mod storage;
 #[cfg(test)]
 mod tests;
 mod validation;
 
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, fmt, path::PathBuf};
 
-use oms_platform_fs_safe::{ConfinedRoot, FsSafeError, validate_relative_path};
-use oms_platform_user::private;
+use oms_contracts::SecretHandleId;
+use oms_platform_fs_safe::validate_relative_path;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use self::validation::validate_host_alias;
 use self::{
     parse::parse_and_validate_document,
-    storage::{
-        acquire_exclusive_lock, check_existing_target_present, ensure_confined_parent_and_target,
-        map_fs_safe_error, map_private_fs_error, open_existing_confined_root,
-        try_acquire_shared_lock, validate_no_parent_traversal,
-    },
+    storage::{ConfinedConfigDir, split_config_components, validate_no_parent_traversal},
     validation::{
-        map_host_ssh_error, reject_dangerous_directives, reject_raw_credential_text,
+        canonicalize_sha256_fingerprint, map_host_ssh_error, reject_raw_credential_text,
         validate_config_path_field, validate_description_field, validate_host_address,
         validate_sha256_fingerprint, validate_tags_field, validate_username_field,
     },
@@ -36,6 +31,7 @@ use crate::{
     endpoint::{DEFAULT_SSH_PORT, SshEndpoint},
     error::SshError,
     security::{validate_no_control_chars, validate_ssh_host},
+    ssh_config::derive_opaque_identity_handle,
 };
 
 /// Default canonical filename for persisted SSH host configurations.
@@ -127,9 +123,14 @@ pub enum SshConfigWriterError {
     #[error("SSH config file exceeds configured limit of {limit_bytes} bytes")]
     FileTooLarge { limit_bytes: usize },
 
-    /// Symlink, parent traversal, or non-regular target path was blocked.
+    /// Symlink, parent traversal, lock replacement, or non-regular target path was blocked.
     #[error("symlink or path escape blocked at `{path}`: {reason}")]
     SymlinkOrEscapeBlocked { path: String, reason: String },
+
+    /// Existing config root, parent directory, config file, or lockfile lacked trusted owner-only
+    /// private permissions.
+    #[error("insecure ownership or permissions at `{path}`: {reason}")]
+    InsecurePermissions { path: String, reason: String },
 
     /// Existing `ssh.json` was corrupt, non-UTF-8, or violated the strict schema.
     #[error("corrupt or unsupported SSH config file: {reason}")]
@@ -155,6 +156,9 @@ impl From<SshConfigWriterError> for SshError {
             SshConfigWriterError::SymlinkOrEscapeBlocked { path, reason } => {
                 Self::CapabilityDenied(format!("symlink or path escape at `{path}`: {reason}"))
             }
+            SshConfigWriterError::InsecurePermissions { path, reason } => Self::CapabilityDenied(
+                format!("insecure ownership or permissions at `{path}`: {reason}"),
+            ),
             SshConfigWriterError::Io { operation, detail } => {
                 Self::Transport(format!("ssh.json {operation}: {detail}"))
             }
@@ -180,7 +184,6 @@ impl StrictHostKeyMode {
     pub(crate) fn parse_strict(raw: &str) -> Result<Self, SshConfigWriterError> {
         validate_no_control_chars(raw, "strict_host_key_mode")
             .map_err(|err| SshConfigWriterError::OptionInjectionBlocked(err.to_string()))?;
-        reject_dangerous_directives(raw, "strict_host_key_mode")?;
         reject_raw_credential_text(raw, "strict_host_key_mode")?;
         match raw {
             "strict" => Ok(Self::Strict),
@@ -190,6 +193,44 @@ impl StrictHostKeyMode {
                     .to_owned(),
             )),
         }
+    }
+}
+
+/// Fully resolved host configuration derived from a validated [`SshHostEntry`], preserving
+/// identity handle binding, `known_hosts` path, strict host-key mode, canonical pinned
+/// fingerprint, and compatibility hint for consumption by [`crate::SshTool`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct ResolvedSshHostEntry {
+    /// Logical host alias key from `ssh.json`.
+    pub alias: String,
+    /// Validated target endpoint (`[user@]host[:port]`).
+    pub endpoint: SshEndpoint,
+    /// Optional opaque [`SecretHandleId`] deterministically derived from `identity_file`.
+    pub identity_key_handle: Option<SecretHandleId>,
+    /// Optional per-host `known_hosts` file path for pinned host-key verification.
+    pub known_hosts_path: Option<String>,
+    /// Effective fail-closed host-key verification mode (`Strict` when unspecified).
+    pub strict_host_key_mode: StrictHostKeyMode,
+    /// Optional canonicalized `SHA256:<base64-no-pad>` host-key fingerprint pin.
+    pub host_key_fingerprint: Option<String>,
+    /// Optional POSIX compatibility shell hint.
+    pub compat: Option<bool>,
+}
+
+impl fmt::Debug for ResolvedSshHostEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedSshHostEntry")
+            .field("alias", &self.alias)
+            .field("endpoint", &self.endpoint)
+            .field(
+                "identity_key_handle",
+                &self.identity_key_handle.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("known_hosts_path", &self.known_hosts_path)
+            .field("strict_host_key_mode", &self.strict_host_key_mode)
+            .field("host_key_fingerprint", &self.host_key_fingerprint)
+            .field("compat", &self.compat)
+            .finish()
     }
 }
 
@@ -342,7 +383,10 @@ impl SshHostEntry {
         Ok(())
     }
 
-    /// Convert this validated entry into an [`SshEndpoint`].
+    /// Convert this validated entry into an [`SshEndpoint`] containing only the network address.
+    ///
+    /// Prefer [`Self::to_resolved_host`] when connecting so identity, `known_hosts`, fingerprint
+    /// pinning, strict mode, and compatibility policy fields are preserved and enforced.
     pub fn to_endpoint(&self) -> Result<SshEndpoint, SshConfigWriterError> {
         self.validate()?;
         let canonical_host = validate_ssh_host(&self.host).map_err(map_host_ssh_error)?;
@@ -351,6 +395,35 @@ impl SshHostEntry {
             username: self.user.clone(),
             port: self.port.unwrap_or(DEFAULT_SSH_PORT),
             explicit_port: self.port.is_some(),
+        })
+    }
+
+    /// Convert this validated entry into a [`ResolvedSshHostEntry`] preserving its opaque
+    /// identity handle, `known_hosts` path, strict host-key mode, canonical SHA-256 fingerprint
+    /// pin, and compatibility hint.
+    pub fn to_resolved_host(&self) -> Result<ResolvedSshHostEntry, SshConfigWriterError> {
+        let endpoint = self.to_endpoint()?;
+        let identity_key_handle = match &self.identity_file {
+            Some(path) => Some(derive_opaque_identity_handle(path).map_err(|err| {
+                SshConfigWriterError::InvalidPathField {
+                    field: "identity_file",
+                    reason: err.to_string(),
+                }
+            })?),
+            None => None,
+        };
+        let host_key_fingerprint = match &self.host_key_fingerprint {
+            Some(fingerprint) => Some(canonicalize_sha256_fingerprint(fingerprint)?),
+            None => None,
+        };
+        Ok(ResolvedSshHostEntry {
+            alias: self.alias.clone(),
+            endpoint,
+            identity_key_handle,
+            known_hosts_path: self.known_hosts_path.clone(),
+            strict_host_key_mode: self.strict_host_key_mode.unwrap_or_default(),
+            host_key_fingerprint,
+            compat: self.compat,
         })
     }
 
@@ -424,10 +497,10 @@ struct StoredSshHostRecord {
 
 /// Hardened reader and atomic `0o600` writer for `ssh.json` host configurations.
 ///
-/// Uses [`ConfinedRoot`] for symlink-proof, bounded reads, a private confined sibling lockfile
-/// for cross-thread/cross-process read-modify-write serialization, and
-/// [`oms_platform_user::private::replace_file`] for atomic private persistence, while never
-/// silently overwriting corrupt, oversized, or symlinked configuration files.
+/// Requires trusted owner-private permissions on every existing parent directory, config file, and
+/// sibling lockfile, and keeps lock acquisition, bounded reads, temporary staging, durable sync,
+/// and atomic rename strictly handle-relative through [`oms_platform_fs_safe::ConfinedRoot`],
+/// while never silently overwriting corrupt, oversized, insecure, or symlinked files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshHostConfigWriter {
     root_dir: PathBuf,
@@ -439,7 +512,8 @@ pub struct SshHostConfigWriter {
 impl SshHostConfigWriter {
     /// Create a writer targeting `config_path` (e.g. `<dir>/ssh.json`).
     ///
-    /// Rejects empty paths, control characters, missing filenames, and `..` traversal components.
+    /// Rejects empty paths, control characters, missing filenames, reserved metadata filenames,
+    /// and `..` traversal components.
     pub fn new(config_path: impl Into<PathBuf>) -> Result<Self, SshConfigWriterError> {
         let path = config_path.into();
         validate_no_parent_traversal(&path)?;
@@ -456,6 +530,7 @@ impl SshHostConfigWriter {
                 reason: err.to_string(),
             }
         })?;
+        let _parts = split_config_components(file_name)?;
         let root_dir = match path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
             _ => PathBuf::from("."),
@@ -488,12 +563,7 @@ impl SshHostConfigWriter {
             });
         }
         validate_no_parent_traversal(&root)?;
-        validate_relative_path(&rel).map_err(|err| {
-            SshConfigWriterError::SymlinkOrEscapeBlocked {
-                path: rel.clone(),
-                reason: err.to_string(),
-            }
-        })?;
+        let _parts = split_config_components(&rel)?;
         Ok(Self {
             root_dir: root,
             relative_path: rel,
@@ -535,14 +605,15 @@ impl SshHostConfigWriter {
     ///
     /// Returns an empty [`SshHostConfigFile`] if the config file (or its not-yet-created parent
     /// directory) does not exist. Acquires a shared OS lock when the sibling lockfile is present,
-    /// and fails closed on symlinks, non-regular files, oversized files (checking `truncated` on
-    /// bounded reads), corrupt JSON, forbidden directives, or raw credential fields.
+    /// and fails closed on insecure ownership/permissions, symlinks, non-regular files, oversized
+    /// files, corrupt JSON, missing `hosts` map, forbidden directives, or raw credential fields.
     pub fn load(&self) -> Result<SshHostConfigFile, SshConfigWriterError> {
-        let Some(root) = open_existing_confined_root(&self.root_dir)? else {
+        let Some(confined) = ConfinedConfigDir::open_existing(&self.root_dir, &self.relative_path)?
+        else {
             return Ok(SshHostConfigFile::default());
         };
-        let _shared_lock = try_acquire_shared_lock(&root, &self.root_dir, &self.relative_path)?;
-        self.load_from_root(&root)
+        let _shared_lock = confined.try_acquire_shared_lock()?;
+        self.load_from_dir(&confined)
     }
 
     /// List all validated host entries in deterministic alias order.
@@ -553,14 +624,61 @@ impl SshHostConfigWriter {
 
     /// Validate and add a new host entry to `ssh.json` under an exclusive OS lock.
     ///
-    /// Rejects duplicate aliases, invalid/injected fields, host-count overflow, and never
-    /// clobbers an existing corrupt, oversized, or symlinked file.
+    /// Rejects duplicate aliases, invalid/injected fields, host-count overflow, insecure roots or
+    /// targets, and never clobbers an existing corrupt, oversized, or symlinked file.
     pub fn add(&self, entry: SshHostEntry) -> Result<SshHostEntry, SshConfigWriterError> {
         entry.validate()?;
-        let (root, target_path) =
-            ensure_confined_parent_and_target(&self.root_dir, &self.relative_path)?;
-        let _exclusive_lock = acquire_exclusive_lock(&root, &self.root_dir, &self.relative_path)?;
-        let mut config = self.load_from_root(&root)?;
+        let confined = ConfinedConfigDir::open_or_create(&self.root_dir, &self.relative_path)?;
+        self.add_in_dir(&confined, entry)
+    }
+
+    #[cfg(test)]
+    pub(super) fn add_with_post_open_hook<HookFn>(
+        &self,
+        entry: SshHostEntry,
+        after_open: HookFn,
+    ) -> Result<SshHostEntry, SshConfigWriterError>
+    where
+        HookFn: FnOnce(),
+    {
+        entry.validate()?;
+        let confined = ConfinedConfigDir::open_or_create(&self.root_dir, &self.relative_path)?;
+        after_open();
+        self.add_in_dir(&confined, entry)
+    }
+
+    #[cfg(test)]
+    pub(super) fn add_with_pre_lock_hook<HookFn>(
+        &self,
+        entry: SshHostEntry,
+        before_lock: HookFn,
+    ) -> Result<SshHostEntry, SshConfigWriterError>
+    where
+        HookFn: FnOnce(),
+    {
+        entry.validate()?;
+        let confined = ConfinedConfigDir::open_or_create(&self.root_dir, &self.relative_path)?;
+        let _exclusive_lock = confined.acquire_exclusive_lock_with_hook(before_lock)?;
+        let mut config = self.load_from_dir(&confined)?;
+        self.insert_and_persist_locked(&confined, &mut config, entry)
+    }
+
+    fn add_in_dir(
+        &self,
+        confined: &ConfinedConfigDir,
+        entry: SshHostEntry,
+    ) -> Result<SshHostEntry, SshConfigWriterError> {
+        let _exclusive_lock = confined.acquire_exclusive_lock()?;
+        let mut config = self.load_from_dir(confined)?;
+        self.insert_and_persist_locked(confined, &mut config, entry)
+    }
+
+    fn insert_and_persist_locked(
+        &self,
+        confined: &ConfinedConfigDir,
+        config: &mut SshHostConfigFile,
+        entry: SshHostEntry,
+    ) -> Result<SshHostEntry, SshConfigWriterError> {
         if config.hosts.contains_key(&entry.alias) {
             return Err(SshConfigWriterError::DuplicateHostAlias(entry.alias));
         }
@@ -578,30 +696,30 @@ impl SshHostConfigWriter {
             });
         }
         config.hosts.insert(entry.alias.clone(), entry.clone());
-        self.write_config_locked(&root, &target_path, &config)?;
+        self.write_config_locked(confined, config)?;
         Ok(entry)
     }
 
     /// Validate and update an existing host entry in `ssh.json` under an exclusive OS lock.
     ///
     /// Fails closed with [`SshConfigWriterError::HostNotFound`] if the alias does not exist, and
-    /// never clobbers an existing corrupt, oversized, or symlinked file.
+    /// never clobbers an existing corrupt, oversized, insecure, or symlinked file.
     pub fn update(&self, entry: SshHostEntry) -> Result<SshHostEntry, SshConfigWriterError> {
         entry.validate()?;
-        let Some(root) = open_existing_confined_root(&self.root_dir)? else {
+        let Some(confined) = ConfinedConfigDir::open_existing(&self.root_dir, &self.relative_path)?
+        else {
             return Err(SshConfigWriterError::HostNotFound(entry.alias));
         };
-        let target_path = self.config_path();
-        if !check_existing_target_present(&root, &self.relative_path, &target_path)? {
+        if !confined.target_exists_regular()? {
             return Err(SshConfigWriterError::HostNotFound(entry.alias));
         }
-        let _exclusive_lock = acquire_exclusive_lock(&root, &self.root_dir, &self.relative_path)?;
-        let mut config = self.load_from_root(&root)?;
+        let _exclusive_lock = confined.acquire_exclusive_lock()?;
+        let mut config = self.load_from_dir(&confined)?;
         if !config.hosts.contains_key(&entry.alias) {
             return Err(SshConfigWriterError::HostNotFound(entry.alias));
         }
         config.hosts.insert(entry.alias.clone(), entry.clone());
-        self.write_config_locked(&root, &target_path, &config)?;
+        self.write_config_locked(&confined, &config)?;
         Ok(entry)
     }
 
@@ -609,52 +727,48 @@ impl SshHostConfigWriter {
     /// returning the removed entry.
     ///
     /// Fails closed if `alias` is invalid or absent, or if the existing file is corrupt,
-    /// oversized, or a symlink.
+    /// oversized, insecure, or a symlink.
     pub fn remove(&self, alias: &str) -> Result<SshHostEntry, SshConfigWriterError> {
         validate_host_alias(alias)?;
-        let Some(root) = open_existing_confined_root(&self.root_dir)? else {
+        let Some(confined) = ConfinedConfigDir::open_existing(&self.root_dir, &self.relative_path)?
+        else {
             return Err(SshConfigWriterError::HostNotFound(alias.to_owned()));
         };
-        let target_path = self.config_path();
-        if !check_existing_target_present(&root, &self.relative_path, &target_path)? {
+        if !confined.target_exists_regular()? {
             return Err(SshConfigWriterError::HostNotFound(alias.to_owned()));
         }
-        let _exclusive_lock = acquire_exclusive_lock(&root, &self.root_dir, &self.relative_path)?;
-        let mut config = self.load_from_root(&root)?;
+        let _exclusive_lock = confined.acquire_exclusive_lock()?;
+        let mut config = self.load_from_dir(&confined)?;
         let removed = config
             .hosts
             .remove(alias)
             .ok_or_else(|| SshConfigWriterError::HostNotFound(alias.to_owned()))?;
-        self.write_config_locked(&root, &target_path, &config)?;
+        self.write_config_locked(&confined, &config)?;
         Ok(removed)
     }
 
-    fn load_from_root(
+    fn load_from_dir(
         &self,
-        root: &ConfinedRoot,
+        confined: &ConfinedConfigDir,
     ) -> Result<SshHostConfigFile, SshConfigWriterError> {
-        let bounded = match root.read_file_bounded(&self.relative_path, self.max_file_bytes) {
-            Ok(read_res) => read_res,
-            Err(FsSafeError::NotFound { .. }) => return Ok(SshHostConfigFile::default()),
-            Err(err) => return Err(map_fs_safe_error(err, &self.config_path())),
+        let Some((bytes, truncated)) = confined.read_target_bounded(self.max_file_bytes)? else {
+            return Ok(SshHostConfigFile::default());
         };
-        if bounded.truncated || bounded.bytes.len() > self.max_file_bytes {
+        if truncated || bytes.len() > self.max_file_bytes {
             return Err(SshConfigWriterError::FileTooLarge {
                 limit_bytes: self.max_file_bytes,
             });
         }
-        let content = String::from_utf8(bounded.bytes).map_err(|err| {
-            SshConfigWriterError::CorruptConfig {
+        let content =
+            String::from_utf8(bytes).map_err(|err| SshConfigWriterError::CorruptConfig {
                 reason: format!("invalid UTF-8 in ssh.json: {err}"),
-            }
-        })?;
+            })?;
         parse_and_validate_document(&content, self.max_hosts)
     }
 
     fn write_config_locked(
         &self,
-        root: &ConfinedRoot,
-        target_path: &Path,
+        confined: &ConfinedConfigDir,
         config: &SshHostConfigFile,
     ) -> Result<(), SshConfigWriterError> {
         if config.hosts.len() > self.max_hosts {
@@ -689,9 +803,6 @@ impl SshHostConfigWriter {
             });
         }
 
-        let _present = check_existing_target_present(root, &self.relative_path, target_path)?;
-        private::replace_file(target_path, serialized.as_bytes()).map_err(|err| {
-            map_private_fs_error(&err, "atomically persist private ssh.json", target_path)
-        })
+        confined.write_target_atomic_private(serialized.as_bytes())
     }
 }

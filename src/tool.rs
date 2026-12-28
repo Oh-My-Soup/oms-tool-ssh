@@ -13,6 +13,7 @@ mod sessions;
 use std::{
     collections::BTreeMap,
     fmt, fs, io,
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -22,6 +23,7 @@ use oms_contracts::{
     RedirectPolicy, ResourceHandleId, SchedulingClass, SecretHandleId, SpeculationClass,
     ToolDescriptor, ToolInvocation, ToolOutput,
 };
+use oms_platform_fs_safe::{ConfinedRoot, FsSafeError};
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 
 pub use self::{
@@ -37,14 +39,16 @@ use self::{
 };
 use crate::{
     auth::AuthMethod,
+    config_writer::{ResolvedSshHostEntry, SshHostConfigFile, StrictHostKeyMode},
     endpoint::{DEFAULT_SSH_PORT, SshEndpoint},
     error::SshError,
-    known_hosts::KnownHostsStore,
+    known_hosts::{KnownHostsStore, PresentedHostKey},
     security::{
         SshForwardType, SshPortForward, parse_ssh_destination, validate_no_control_chars,
         validate_session_name, validate_ssh_host, validate_ssh_user,
         verify_network_connect_capability, verify_secret_use_capability,
     },
+    ssh_config::MAX_SSH_CONFIG_BYTES,
     uri::resolve_ssh_uri,
 };
 
@@ -53,6 +57,14 @@ pub const SSH_TOOL_ID: &str = "ssh";
 
 /// Opaque program handle representing the confined OpenSSH `ssh` client binary.
 pub const OPENSSH_CLIENT_HANDLE: &str = "openssh-client";
+
+/// Per-host fail-closed verification policy carried from a validated `ssh.json` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct HostKeyPolicy {
+    pub(super) known_hosts_path: Option<String>,
+    pub(super) strict_mode: StrictHostKeyMode,
+    pub(super) pinned_fingerprint: Option<String>,
+}
 
 /// What a call contacts, worked out without I/O.
 struct CallTarget {
@@ -63,6 +75,10 @@ struct CallTarget {
     forwards: Vec<SshPortForward>,
     /// Optional validated `ProxyJump` hops resolved from `~/.ssh/config`.
     proxy_jump: Vec<SshEndpoint>,
+    /// Optional per-host verification policy from `ssh.json`.
+    host_key_policy: Option<HostKeyPolicy>,
+    /// Optional POSIX compatibility mode hint from `ssh.json`.
+    compat: Option<bool>,
 }
 
 /// Slot 3 Hardened SSH tool (`oms_sdk::Tool`).
@@ -106,6 +122,23 @@ impl SshTool {
             .collect()
     }
 
+    pub(super) fn load_ssh_hosts_config(&self) -> Result<Option<SshHostConfigFile>, SshError> {
+        if let Some(writer) = &self.config.ssh_hosts_config_writer {
+            return Ok(Some(writer.load()?));
+        }
+        Ok(self.config.ssh_hosts_config.as_deref().cloned())
+    }
+
+    fn resolve_ssh_json_host(&self, alias: &str) -> Result<Option<ResolvedSshHostEntry>, SshError> {
+        let Some(hosts_cfg) = self.load_ssh_hosts_config()? else {
+            return Ok(None);
+        };
+        let Some(entry) = hosts_cfg.get(alias) else {
+            return Ok(None);
+        };
+        Ok(Some(entry.to_resolved_host()?))
+    }
+
     fn current_known_hosts(&self) -> Result<Arc<KnownHostsStore>, SshError> {
         let Some(path) = &self.config.known_hosts_file else {
             return Ok(Arc::clone(&self.config.known_hosts));
@@ -127,39 +160,71 @@ impl SshTool {
     /// connecting.
     ///
     /// One pinned key is enough, but a revoked key refuses the host. A host that is not in
-    /// `known_hosts` is refused without contacting it.
+    /// `known_hosts` (or does not match a pinned `ssh.json` fingerprint / per-host
+    /// `known_hosts_path`) is refused fail-closed.
     async fn verify_endpoint_host_key(
         &self,
         endpoint: &SshEndpoint,
         proxy_jump: &[SshEndpoint],
+        policy: Option<&HostKeyPolicy>,
     ) -> Result<Option<String>, SshError> {
-        let known_hosts = self.current_known_hosts()?;
-        let mut fingerprint = None;
-        let mut refusal = SshError::UnknownHostKey {
-            host: endpoint.host.clone(),
-            port: endpoint.port,
+        let default_known_hosts = self.current_known_hosts()?;
+        let per_host_known_hosts = match policy.and_then(|cfg| cfg.known_hosts_path.as_deref()) {
+            Some(raw_path) => Some(Arc::new(load_confined_known_hosts(raw_path)?)),
+            None => None,
         };
-        if !known_hosts.names_host(&endpoint.host, endpoint.port) {
-            return Err(refusal);
+        let effective_known_hosts = per_host_known_hosts
+            .as_ref()
+            .unwrap_or(&default_known_hosts);
+
+        let strict_mode = policy.map_or(StrictHostKeyMode::Strict, |cfg| cfg.strict_mode);
+        let pinned_fp = policy.and_then(|cfg| cfg.pinned_fingerprint.as_deref());
+        let requires_known_hosts_entry =
+            strict_mode == StrictHostKeyMode::Strict || per_host_known_hosts.is_some();
+
+        if strict_mode == StrictHostKeyMode::PinnedFingerprint && pinned_fp.is_none() {
+            return Err(SshError::InvalidArgument(
+                "strict_host_key_mode `pinned_fingerprint` requires `host_key_fingerprint`"
+                    .to_owned(),
+            ));
         }
+
+        if requires_known_hosts_entry
+            && !effective_known_hosts.names_host(&endpoint.host, endpoint.port)
+        {
+            return Err(SshError::UnknownHostKey {
+                host: endpoint.host.clone(),
+                port: endpoint.port,
+            });
+        }
+
         let Some(presented_keys) = self
             .config
             .transport
             .fetch_host_keys_with_proxy_jump(endpoint, proxy_jump)
             .await?
         else {
+            if pinned_fp.is_some()
+                || strict_mode == StrictHostKeyMode::PinnedFingerprint
+                || per_host_known_hosts.is_some()
+            {
+                return Err(SshError::CapabilityDenied(format!(
+                    "transport did not expose host keys for `{}:{}` to enforce ssh.json host-key policy",
+                    endpoint.host, endpoint.port
+                )));
+            }
             return Ok(None);
         };
-        for presented in presented_keys {
-            match known_hosts.verify_host_key(&endpoint.host, endpoint.port, &presented) {
-                Ok(verified) => {
-                    fingerprint.get_or_insert(verified.sha256_fingerprint);
-                }
-                Err(error @ SshError::RevokedHostKey { .. }) => return Err(error),
-                Err(error) => refusal = error,
-            }
-        }
-        fingerprint.map(Some).ok_or(refusal)
+
+        verify_presented_keys_against_policy(
+            endpoint,
+            &presented_keys,
+            &default_known_hosts,
+            per_host_known_hosts.as_deref(),
+            strict_mode,
+            pinned_fp,
+        )
+        .map(Some)
     }
 
     /// Login for a host whose `ssh_config` entry names this `IdentityFile`. Without a credential
@@ -276,22 +341,41 @@ impl SshTool {
             }
         }
 
-        // Resolve host alias via ~/.ssh/config if configured (fail closed on cycles or invalid % tokens).
+        // Resolve host alias via managed `ssh.json` and/or `~/.ssh/config` (fail closed on
+        // corrupt/insecure `ssh.json`, cycles, or invalid `%` tokens).
+        let json_host = self.resolve_ssh_json_host(&dest.host)?;
         let cfg_resolved = match &self.config.ssh_config {
             Some(cfg) => cfg.resolve_checked(&dest.host)?,
             None => crate::ssh_config::ResolvedHostConfig::default(),
         };
 
-        let resolved_hostname = match cfg_resolved.hostname {
-            Some(hn) => validate_ssh_host(&hn)?,
-            None => dest.host.clone(),
+        let resolved_hostname = if let Some(entry) = &json_host {
+            entry.endpoint.host.clone()
+        } else if let Some(hn) = cfg_resolved.hostname {
+            validate_ssh_host(&hn)?
+        } else {
+            dest.host.clone()
         };
-        let resolved_user = explicit_user.or(dest.username).or(cfg_resolved.user);
-        let explicit_port_flag =
-            input.port.is_some() || dest.port.is_some() || cfg_resolved.port.is_some();
+        let resolved_user = explicit_user
+            .or(dest.username)
+            .or_else(|| {
+                json_host
+                    .as_ref()
+                    .and_then(|entry| entry.endpoint.username.clone())
+            })
+            .or(cfg_resolved.user);
+        let json_port = json_host
+            .as_ref()
+            .filter(|entry| entry.endpoint.explicit_port)
+            .map(|entry| entry.endpoint.port);
+        let explicit_port_flag = input.port.is_some()
+            || dest.port.is_some()
+            || json_port.is_some()
+            || cfg_resolved.port.is_some();
         let resolved_port = input
             .port
             .or(dest.port)
+            .or(json_port)
             .or(cfg_resolved.port)
             .unwrap_or(DEFAULT_SSH_PORT);
 
@@ -311,9 +395,21 @@ impl SshTool {
             AuthMethod::KeyHandle(validate_opaque_secret_handle(kh, "key_handle")?)
         } else if let Some(ph) = &input.password_handle {
             AuthMethod::PasswordHandle(validate_opaque_secret_handle(ph, "password_handle")?)
+        } else if let Some(handle) = json_host
+            .as_ref()
+            .and_then(|entry| entry.identity_key_handle.clone())
+        {
+            AuthMethod::KeyHandle(handle)
         } else {
             self.config_auth(cfg_resolved.identity_key_handle)
         };
+
+        let host_key_policy = json_host.as_ref().map(|entry| HostKeyPolicy {
+            known_hosts_path: entry.known_hosts_path.clone(),
+            strict_mode: entry.strict_host_key_mode,
+            pinned_fingerprint: entry.host_key_fingerprint.clone(),
+        });
+        let compat = json_host.as_ref().and_then(|entry| entry.compat);
 
         let mut forwards = self.requested_forwards(input)?;
         for cf in cfg_resolved.forwards {
@@ -328,6 +424,8 @@ impl SshTool {
             auth,
             forwards,
             proxy_jump: cfg_resolved.proxy_jump,
+            host_key_policy,
+            compat,
         })
     }
 
@@ -381,8 +479,203 @@ impl SshTool {
             auth,
             forwards,
             proxy_jump,
+            host_key_policy: None,
+            compat: None,
         }))
     }
+}
+
+fn load_confined_known_hosts(raw_path: &str) -> Result<KnownHostsStore, SshError> {
+    validate_no_control_chars(raw_path, "known_hosts_path")?;
+    let resolved_path = if let Some(tail) = raw_path.strip_prefix("~/") {
+        let home = oms_platform_user::home_dir().ok_or_else(|| {
+            SshError::InvalidArgument(
+                "cannot resolve `~/` in ssh.json `known_hosts_path`: home directory unavailable"
+                    .to_owned(),
+            )
+        })?;
+        home.join(tail)
+    } else {
+        PathBuf::from(raw_path)
+    };
+    if resolved_path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(SshError::CapabilityDenied(format!(
+            "parent traversal is forbidden in ssh.json `known_hosts_path` `{raw_path}`"
+        )));
+    }
+    let file_name = resolved_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            SshError::InvalidArgument(format!(
+                "ssh.json `known_hosts_path` `{raw_path}` must end with a UTF-8 filename"
+            ))
+        })?;
+    let parent_dir = match resolved_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let mut prefix = PathBuf::new();
+    for component in parent_dir.components() {
+        prefix.push(component.as_os_str());
+        if matches!(component, Component::RootDir | Component::Prefix(_)) {
+            continue;
+        }
+        if cfg!(target_os = "macos") && matches!(prefix.to_str(), Some("/tmp" | "/var" | "/etc")) {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&prefix) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(SshError::CapabilityDenied(format!(
+                    "refused unsafe symlink or non-directory ancestor in ssh.json `known_hosts_path` `{raw_path}`"
+                )));
+            }
+        }
+    }
+    let root =
+        ConfinedRoot::open(parent_dir).map_err(|err| map_known_hosts_fs_error(err, raw_path))?;
+    let bounded = root
+        .read_file_bounded(file_name, MAX_SSH_CONFIG_BYTES)
+        .map_err(|err| map_known_hosts_fs_error(err, raw_path))?;
+    if bounded.truncated || bounded.bytes.len() > MAX_SSH_CONFIG_BYTES {
+        return Err(SshError::InvalidArgument(format!(
+            "ssh.json `known_hosts_path` `{raw_path}` exceeds {MAX_SSH_CONFIG_BYTES} byte limit"
+        )));
+    }
+    let content = String::from_utf8(bounded.bytes).map_err(|err| {
+        SshError::InvalidArgument(format!(
+            "ssh.json `known_hosts_path` `{raw_path}` is not valid UTF-8: {err}"
+        ))
+    })?;
+    KnownHostsStore::parse_user_known_hosts(&content)
+}
+
+fn map_known_hosts_fs_error(error: FsSafeError, raw_path: &str) -> SshError {
+    match error {
+        FsSafeError::SymlinkBlocked { .. }
+        | FsSafeError::PathEscape { .. }
+        | FsSafeError::PathTraversal { .. }
+        | FsSafeError::NotARegularFile { .. }
+        | FsSafeError::NotADirectory { .. } => SshError::CapabilityDenied(format!(
+            "refused unsafe ssh.json `known_hosts_path` `{raw_path}`: {error}"
+        )),
+        FsSafeError::NotFound { .. } => SshError::Transport(format!(
+            "configured ssh.json `known_hosts_path` `{raw_path}` does not exist"
+        )),
+        other => SshError::Transport(format!(
+            "cannot read ssh.json `known_hosts_path` `{raw_path}`: {other}"
+        )),
+    }
+}
+
+fn verify_presented_keys_against_policy(
+    endpoint: &SshEndpoint,
+    presented_keys: &[PresentedHostKey],
+    default_known_hosts: &KnownHostsStore,
+    per_host_known_hosts: Option<&KnownHostsStore>,
+    strict_mode: StrictHostKeyMode,
+    pinned_fp: Option<&str>,
+) -> Result<String, SshError> {
+    if presented_keys.is_empty() {
+        return Err(SshError::UnknownHostKey {
+            host: endpoint.host.clone(),
+            port: endpoint.port,
+        });
+    }
+
+    // Revocations in either the default store or a per-host store ALWAYS fail closed first, even
+    // when a matching fingerprint is pinned in `ssh.json`.
+    for presented in presented_keys {
+        if let Err(revoked @ SshError::RevokedHostKey { .. }) =
+            default_known_hosts.verify_host_key(&endpoint.host, endpoint.port, presented)
+        {
+            return Err(revoked);
+        }
+        if let Some(custom_kh) = per_host_known_hosts {
+            if let Err(revoked @ SshError::RevokedHostKey { .. }) =
+                custom_kh.verify_host_key(&endpoint.host, endpoint.port, presented)
+            {
+                return Err(revoked);
+            }
+        }
+    }
+
+    let effective_known_hosts = per_host_known_hosts.unwrap_or(default_known_hosts);
+    let mut matched_fingerprint = None;
+    let mut refusal = SshError::UnknownHostKey {
+        host: endpoint.host.clone(),
+        port: endpoint.port,
+    };
+
+    match strict_mode {
+        StrictHostKeyMode::Strict => {
+            for presented in presented_keys {
+                match effective_known_hosts.verify_host_key(
+                    &endpoint.host,
+                    endpoint.port,
+                    presented,
+                ) {
+                    Ok(verified) => {
+                        if let Some(expected_fp) = pinned_fp {
+                            if verified.sha256_fingerprint == expected_fp {
+                                matched_fingerprint.get_or_insert(verified.sha256_fingerprint);
+                            } else {
+                                refusal = SshError::HostKeyMismatch {
+                                    host: endpoint.host.clone(),
+                                    port: endpoint.port,
+                                    expected: vec![expected_fp.to_owned()],
+                                    presented: verified.sha256_fingerprint,
+                                };
+                            }
+                        } else {
+                            matched_fingerprint.get_or_insert(verified.sha256_fingerprint);
+                        }
+                    }
+                    Err(error) => refusal = error,
+                }
+            }
+        }
+        StrictHostKeyMode::PinnedFingerprint => {
+            let expected_fp = pinned_fp.ok_or_else(|| {
+                SshError::InvalidArgument(
+                    "strict_host_key_mode `pinned_fingerprint` requires `host_key_fingerprint`"
+                        .to_owned(),
+                )
+            })?;
+            for presented in presented_keys {
+                let kh_ok = match per_host_known_hosts {
+                    Some(custom_kh) => {
+                        match custom_kh.verify_host_key(&endpoint.host, endpoint.port, presented) {
+                            Ok(_) => true,
+                            Err(error) => {
+                                refusal = error;
+                                false
+                            }
+                        }
+                    }
+                    None => true,
+                };
+                if !kh_ok {
+                    continue;
+                }
+                if presented.sha256_fingerprint == expected_fp {
+                    matched_fingerprint.get_or_insert_with(|| presented.sha256_fingerprint.clone());
+                } else {
+                    refusal = SshError::HostKeyMismatch {
+                        host: endpoint.host.clone(),
+                        port: endpoint.port,
+                        expected: vec![expected_fp.to_owned()],
+                        presented: presented.sha256_fingerprint.clone(),
+                    };
+                }
+            }
+        }
+    }
+
+    matched_fingerprint.ok_or(refusal)
 }
 
 #[expect(
@@ -582,7 +875,7 @@ impl Tool for SshTool {
         let out = match input.op {
             SshOp::Connect => self.handle_connect(&input, &invocation).await?,
             SshOp::Disconnect => self.handle_disconnect(&input).await?,
-            SshOp::List => self.handle_list(),
+            SshOp::List => self.handle_list()?,
             SshOp::Forward => self.handle_forward(&input, &invocation).await?,
             SshOp::Unforward => self.handle_unforward(&input).await?,
             SshOp::Exec => self.handle_exec(&input, &invocation, &mut ctx).await?,

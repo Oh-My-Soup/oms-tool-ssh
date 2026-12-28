@@ -48,8 +48,9 @@ pub use auth::AuthMethod;
 pub use config_writer::{
     DEFAULT_MAX_SSH_HOST_ENTRIES, DEFAULT_MAX_SSH_HOSTS_FILE_BYTES, MAX_DESCRIPTION_LEN,
     MAX_HOST_ALIAS_LEN, MAX_PATH_VALUE_LEN, MAX_SSH_HOST_ENTRIES_CAP, MAX_SSH_HOSTS_FILE_BYTES_CAP,
-    MAX_TAG_LEN, MAX_TAGS_PER_HOST, SSH_HOSTS_CONFIG_FILENAME, SshConfigWriterError,
-    SshHostConfigFile, SshHostConfigWriter, SshHostEntry, StrictHostKeyMode, validate_host_alias,
+    MAX_TAG_LEN, MAX_TAGS_PER_HOST, ResolvedSshHostEntry, SSH_HOSTS_CONFIG_FILENAME,
+    SshConfigWriterError, SshHostConfigFile, SshHostConfigWriter, SshHostEntry, StrictHostKeyMode,
+    validate_host_alias,
 };
 pub use control_master::{
     ControlCommand, ControlMasterConfig, ControlMasterEntry, ControlMasterManager,

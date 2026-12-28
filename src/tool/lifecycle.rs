@@ -8,7 +8,7 @@ use std::{
 
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
-use super::SshTool;
+use super::{HostKeyPolicy, SshTool};
 use crate::{
     auth::AuthMethod, endpoint::SshEndpoint, error::SshError, host_info::SshHostInfo,
     security::SshPortForward, session_info::SshSessionInfo,
@@ -36,6 +36,8 @@ pub(super) struct ActiveSessionRecord {
     pub(super) forwards: Vec<SshPortForward>,
     /// `None` if only the transport itself saw the key.
     pub(super) verified_fingerprint: Option<String>,
+    /// Optional per-host verification policy from `ssh.json`, re-enforced on `exec` and `forward`.
+    pub(super) host_key_policy: Option<HostKeyPolicy>,
 }
 
 impl fmt::Debug for ActiveSessionRecord {
@@ -49,6 +51,7 @@ impl fmt::Debug for ActiveSessionRecord {
             .field("host_info", &self.host_info)
             .field("forwards", &self.forwards)
             .field("verified_fingerprint", &self.verified_fingerprint)
+            .field("host_key_policy", &self.host_key_policy)
             .finish()
     }
 }
@@ -421,6 +424,21 @@ impl SshTool {
     ) -> Result<(SessionInstanceId, SshEndpoint, AuthMethod), SshError> {
         self.open_session_instance_with_proxy_jump(name)
             .map(|(id, endpoint, auth, _)| (id, endpoint, auth))
+    }
+
+    pub(super) fn open_session_host_key_policy(
+        &self,
+        name: &str,
+    ) -> Result<Option<HostKeyPolicy>, SshError> {
+        self.lock_state()
+            .sessions
+            .get(name)
+            .map(|record| record.host_key_policy.clone())
+            .ok_or_else(|| {
+                SshError::NotFound(format!(
+                    "unknown SSH session `{name}`; open it with op=\"connect\" first"
+                ))
+            })
     }
 
     pub(super) fn open_session_instance_with_proxy_jump(
