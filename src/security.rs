@@ -6,6 +6,8 @@ mod capability_grants;
 mod control_chars;
 mod destination;
 mod identifiers;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod macos_acl;
 mod port_forward;
 
 pub use self::{

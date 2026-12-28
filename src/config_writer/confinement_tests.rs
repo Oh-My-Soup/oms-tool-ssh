@@ -1,7 +1,7 @@
 //! Confinement, hostile-permission, ancestor-swap, lock-replacement, and Windows junction
 //! regression tests for [`SshHostConfigWriter`](super::SshHostConfigWriter).
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use std::path::Path;
 use std::{fs, path::PathBuf};
 
@@ -581,4 +581,109 @@ fn windows_junctions_ancestor_swap_lock_replacement_and_hostile_acls_fail_closed
         acl_writer.add(SshHostEntry::new("sec3", "sec3.example.com")),
         Err(SshConfigWriterError::InsecurePermissions { .. })
     ));
+}
+
+#[cfg(target_os = "macos")]
+struct MacOsAclGuard {
+    paths: Vec<PathBuf>,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MacOsAclGuard {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            drop(
+                std::process::Command::new("/bin/chmod")
+                    .arg("-N")
+                    .arg(path)
+                    .output(),
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn add_macos_acl(path: &Path, rule: &str) {
+    let output = std::process::Command::new("/bin/chmod")
+        .args(["+a", rule])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "chmod +a `{rule}` on `{}` failed: {output:?}",
+        path.display()
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn clear_macos_acls(path: &Path) {
+    let output = std::process::Command::new("/bin/chmod")
+        .arg("-N")
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "chmod -N on `{}` failed: {output:?}",
+        path.display()
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_hostile_acls_on_root_config_and_lockfile_fail_closed() {
+    let temp = TempDir::new().unwrap();
+    let acl_root = private_root(&temp, "macos-acl");
+    let acl_writer = SshHostConfigWriter::in_dir(&acl_root).unwrap();
+    acl_writer
+        .add(SshHostEntry::new("sec", "sec.example.com"))
+        .unwrap();
+    let cfg_path = acl_writer.config_path();
+    let lock_path = acl_root.join(".ssh.json.lock");
+    let original_bytes = fs::read(&cfg_path).unwrap();
+    let _guard = MacOsAclGuard {
+        paths: vec![cfg_path.clone(), lock_path.clone(), acl_root.clone()],
+    };
+
+    // 1. Hostile ACL on 0600 ssh.json fails closed on load and write without mutation.
+    add_macos_acl(&cfg_path, "group:everyone allow write");
+    assert!(matches!(
+        acl_writer.load(),
+        Err(SshConfigWriterError::InsecurePermissions { .. })
+    ));
+    assert!(matches!(
+        acl_writer.add(SshHostEntry::new("sec2", "sec2.example.com")),
+        Err(SshConfigWriterError::InsecurePermissions { .. })
+    ));
+    assert_eq!(fs::read(&cfg_path).unwrap(), original_bytes);
+    clear_macos_acls(&cfg_path);
+
+    // 2. Hostile ACL on 0600 lockfile fails closed.
+    add_macos_acl(&lock_path, "user:nobody allow write");
+    assert!(matches!(
+        acl_writer.add(SshHostEntry::new("sec2", "sec2.example.com")),
+        Err(SshConfigWriterError::InsecurePermissions { .. })
+    ));
+    assert_eq!(fs::read(&cfg_path).unwrap(), original_bytes);
+    clear_macos_acls(&lock_path);
+
+    // 3. Hostile ACL on 0700 root directory fails closed.
+    add_macos_acl(&acl_root, "group:everyone allow add_file");
+    assert!(matches!(
+        acl_writer.load(),
+        Err(SshConfigWriterError::InsecurePermissions { .. })
+    ));
+    assert!(matches!(
+        acl_writer.add(SshHostEntry::new("sec3", "sec3.example.com")),
+        Err(SshConfigWriterError::InsecurePermissions { .. })
+    ));
+    assert_eq!(fs::read(&cfg_path).unwrap(), original_bytes);
+    clear_macos_acls(&acl_root);
+
+    // 4. After stripping hostile ACLs, load and write succeed again.
+    acl_writer
+        .add(SshHostEntry::new("restored", "restored.example.com"))
+        .unwrap();
+    assert_eq!(acl_writer.list().unwrap().len(), 2);
 }

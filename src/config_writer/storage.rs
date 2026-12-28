@@ -20,6 +20,8 @@ use oms_platform_fs_safe::{
 use oms_platform_user::private;
 
 use super::SshConfigWriterError;
+#[cfg(target_os = "macos")]
+use crate::security::macos_acl::{MacOsAclError, MacOsEntryKind, verify_owner_private_macos_acl};
 use crate::security::validate_no_control_chars;
 
 /// Maximum attempts to open or atomically initialize the confined lockfile when racing with a
@@ -203,6 +205,22 @@ impl ConfinedConfigDir {
 
         let target_display_path = target_dir_path.join(&leaf_name);
         let lock_display_path = target_dir_path.join(&lock_name);
+
+        #[cfg(target_os = "macos")]
+        {
+            verify_existing_macos_entry_private(
+                &target_dir_root,
+                &leaf_name,
+                &target_display_path,
+                "target ssh.json",
+            )?;
+            verify_existing_macos_entry_private(
+                &target_dir_root,
+                &lock_name,
+                &lock_display_path,
+                "config lockfile",
+            )?;
+        }
 
         #[cfg(windows)]
         {
@@ -565,7 +583,77 @@ fn verify_owner_private_dir(dir: &Path) -> Result<(), SshConfigWriterError> {
     }
     private::check_private(dir)
         .map_err(|err| map_private_fs_error(&err, "verify owner-private config directory", dir))?;
+    #[cfg(target_os = "macos")]
+    {
+        let expected_uid = oms_platform_user::unix::effective_user_id();
+        verify_owner_private_macos_acl(
+            dir,
+            MacOsEntryKind::Directory,
+            expected_uid,
+            meta.dev(),
+            meta.ino(),
+        )
+        .map_err(|err| {
+            map_macos_acl_config_error(&err, "verify macOS extended ACL on config directory", dir)
+        })?;
+    }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn verify_existing_macos_entry_private(
+    dir: &ConfinedRoot,
+    entry_name: &str,
+    display_path: &Path,
+    label: &'static str,
+) -> Result<(), SshConfigWriterError> {
+    let file = match dir.open_file_readonly(entry_name) {
+        Ok(handle) => handle,
+        Err(FsSafeError::NotFound { .. }) => return Ok(()),
+        Err(err) => return Err(map_fs_safe_error(err, display_path)),
+    };
+    verify_opened_private_file(&file, display_path, label)?;
+    let meta = file.metadata().map_err(|err| SshConfigWriterError::Io {
+        operation: "inspect opened ssh config descriptor for macOS ACL check",
+        detail: err.to_string(),
+    })?;
+    let expected_uid = oms_platform_user::unix::effective_user_id();
+    verify_owner_private_macos_acl(
+        display_path,
+        MacOsEntryKind::RegularFile,
+        expected_uid,
+        meta.dev(),
+        meta.ino(),
+    )
+    .map_err(|err| {
+        map_macos_acl_config_error(
+            &err,
+            "verify macOS extended ACL on ssh config entry",
+            display_path,
+        )
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn map_macos_acl_config_error(
+    error: &MacOsAclError,
+    operation: &'static str,
+    path: &Path,
+) -> SshConfigWriterError {
+    match error {
+        MacOsAclError::IdentityMismatch(_) => SshConfigWriterError::SymlinkOrEscapeBlocked {
+            path: path.display().to_string(),
+            reason: error.to_string(),
+        },
+        MacOsAclError::PermissiveAcl(_) => SshConfigWriterError::InsecurePermissions {
+            path: path.display().to_string(),
+            reason: error.to_string(),
+        },
+        MacOsAclError::InspectionFailed(_) => SshConfigWriterError::Io {
+            operation,
+            detail: error.to_string(),
+        },
+    }
 }
 
 #[cfg(windows)]

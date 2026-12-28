@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use std::path::Path;
 use std::{fs, path::PathBuf, sync::Arc};
 
@@ -756,4 +756,187 @@ async fn ssh_tool_rejects_windows_hostile_known_hosts_acls_writable_parents_and_
         matches!(junc_err, SdkError::CapabilityDenied(_)),
         "junction parent dir must be denied, got {junc_err:?}"
     );
+}
+
+#[cfg(target_os = "macos")]
+struct MacOsAclGuard {
+    paths: Vec<PathBuf>,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MacOsAclGuard {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            drop(
+                std::process::Command::new("/bin/chmod")
+                    .arg("-N")
+                    .arg(path)
+                    .output(),
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn add_macos_acl(path: &Path, rule: &str) {
+    let output = std::process::Command::new("/bin/chmod")
+        .args(["+a", rule])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "chmod +a `{rule}` on `{}` failed: {output:?}",
+        path.display()
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn clear_macos_acls(path: &Path) {
+    let output = std::process::Command::new("/bin/chmod")
+        .arg("-N")
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "chmod -N on `{}` failed: {output:?}",
+        path.display()
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn set_macos_xattr(path: &Path, attr_name: &str, attr_value: &str) {
+    let output = std::process::Command::new("/usr/bin/xattr")
+        .args(["-w", attr_name, attr_value])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "xattr -w `{attr_name}` on `{}` failed: {output:?}",
+        path.display()
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn ssh_tool_rejects_macos_hostile_known_hosts_acls_and_writable_parents() {
+    let temp = TempDir::new().unwrap();
+    let cfg_dir = private_root(&temp, "mac-ssh-cfg");
+    let trust_dir = private_root(&temp, "mac-trust-dir");
+    let writer = SshHostConfigWriter::in_dir(&cfg_dir).unwrap();
+
+    let key = PresentedHostKey::ed25519_from_raw_32([0x83; 32]);
+    let kh_path = trust_dir.join("host_known_hosts");
+    let _guard = MacOsAclGuard {
+        paths: vec![kh_path.clone(), trust_dir.clone()],
+    };
+    private::replace_file(
+        &kh_path,
+        format!("{}\n", key.to_known_hosts_line("mac.example.com", 22)).as_bytes(),
+    )
+    .unwrap();
+
+    writer
+        .add(
+            SshHostEntry::new("mac-strict", "mac.example.com")
+                .with_user("ops")
+                .with_known_hosts_path(kh_path.to_str().unwrap())
+                .with_strict_host_key_mode(StrictHostKeyMode::Strict),
+        )
+        .unwrap();
+
+    let mock = MockSshTransport::new();
+    mock.register_host("mac.example.com", 22, key, SshHostInfo::linux_bash());
+    let tool = SshTool::new(
+        SshToolConfig::new(temp.path())
+            .with_ssh_hosts_config_writer(writer)
+            .with_transport(Arc::new(mock)),
+    );
+    let connect_args = json!({ "op": "connect", "host": "mac-strict", "name": "mac-strict" });
+    let caps = tool.invocation_capabilities(&connect_args).unwrap();
+
+    // 1. Hostile extended ACLs on 0600 known_hosts fail closed on connect.
+    for rule in [
+        "group:everyone allow read",
+        "group:everyone allow write",
+        "user:nobody allow write",
+    ] {
+        add_macos_acl(&kh_path, rule);
+        let err = execute_tool(&tool, connect_args.clone(), caps.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "file ACL `{rule}` must be denied, got {err:?}"
+        );
+        clear_macos_acls(&kh_path);
+    }
+
+    // 2. Extended attribute (`@` masking `+`) combined with hostile file ACL still fails closed.
+    set_macos_xattr(&kh_path, "com.oms.test.xattr", "1");
+    add_macos_acl(&kh_path, "group:everyone allow write");
+    let masked_err = execute_tool(&tool, connect_args.clone(), caps.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(masked_err, SdkError::CapabilityDenied(_)),
+        "xattr-masked file ACL must be denied, got {masked_err:?}"
+    );
+    clear_macos_acls(&kh_path);
+
+    // 3. Hostile extended ACLs on 0700 parent directory fail closed even while leaf is 0600.
+    for dir_rule in [
+        "group:everyone allow list",
+        "group:everyone allow add_file",
+        "user:nobody allow add_file,delete_child",
+    ] {
+        add_macos_acl(&trust_dir, dir_rule);
+        let err = execute_tool(&tool, connect_args.clone(), caps.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "parent ACL `{dir_rule}` must be denied, got {err:?}"
+        );
+        clear_macos_acls(&trust_dir);
+    }
+
+    // 4. Clean private trust store connects cleanly, and adding a hostile ACL mid-session denies
+    //    subsequent `exec` and `forward` calls.
+    execute_tool(&tool, connect_args, caps.clone())
+        .await
+        .unwrap();
+    add_macos_acl(&kh_path, "group:everyone allow write");
+    let exec_err = execute_tool(
+        &tool,
+        json!({ "op": "exec", "name": "mac-strict", "command": "id" }),
+        caps.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(exec_err, SdkError::CapabilityDenied(_)),
+        "mid-session hostile ACL on known_hosts must deny exec, got {exec_err:?}"
+    );
+    let fwd_err = execute_tool(
+        &tool,
+        json!({ "op": "forward", "name": "mac-strict", "forward": "D:1093" }),
+        caps,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(fwd_err, SdkError::CapabilityDenied(_)),
+        "mid-session hostile ACL on known_hosts must deny forward, got {fwd_err:?}"
+    );
+    clear_macos_acls(&kh_path);
+    execute_tool(
+        &tool,
+        json!({ "op": "disconnect", "name": "mac-strict" }),
+        vec![],
+    )
+    .await
+    .unwrap();
 }
