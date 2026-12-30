@@ -45,6 +45,7 @@ impl SshTool {
 
         let (instance_id, endpoint, auth, proxy_jump) =
             self.open_session_instance_with_proxy_jump(&target_name)?;
+        let host_key_policy = self.open_session_host_key_policy(&target_name)?;
 
         self.enforce_endpoint_capabilities(&endpoint, &auth, &invocation.granted_capabilities)?;
         for jump_hop in &proxy_jump {
@@ -65,7 +66,7 @@ impl SshTool {
 
         // Re-verify host-key pinning fail-closed before opening new tunnels.
         let _ = self
-            .verify_endpoint_host_key(&endpoint, &proxy_jump)
+            .verify_endpoint_host_key(&endpoint, &proxy_jump, host_key_policy.as_ref())
             .await?;
 
         let route = TransportRoute {

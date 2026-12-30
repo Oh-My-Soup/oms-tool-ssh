@@ -42,6 +42,7 @@ impl SshTool {
 
         let (target_name, remote_cwd) = self.resolve_exec_session(input)?;
         let (endpoint, auth, proxy_jump) = self.open_session_with_proxy_jump(&target_name)?;
+        let host_key_policy = self.open_session_host_key_policy(&target_name)?;
 
         // 1. Re-validate NetworkConnect (+ optional SecretUse) capability before execution,
         //    including any ProxyJump hops bound to this session.
@@ -56,7 +57,7 @@ impl SshTool {
 
         // 2. Mandatory host-key re-verification before exec (MITM fail-closed!).
         let verified_fp = self
-            .verify_endpoint_host_key(&endpoint, &proxy_jump)
+            .verify_endpoint_host_key(&endpoint, &proxy_jump, host_key_policy.as_ref())
             .await?;
 
         let timeout_ms = match input.timeout_ms {

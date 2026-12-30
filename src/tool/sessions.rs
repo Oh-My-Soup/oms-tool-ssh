@@ -5,7 +5,7 @@ use std::collections::btree_map::Entry;
 use oms_contracts::{ContentBlock, ToolInvocation, ToolOutput};
 
 use super::{
-    CallTarget, SshTool,
+    CallTarget, HostKeyPolicy, SshTool,
     input::SshToolInput,
     lifecycle::{
         ActiveSessionRecord, HostLockGuard, PendingCleanupGuard, TransportRoute, host_key,
@@ -25,6 +25,7 @@ fn validate_reconnect_compatibility(
     endpoint: &SshEndpoint,
     auth: &AuthMethod,
     proxy_jump: &[SshEndpoint],
+    host_key_policy: Option<&HostKeyPolicy>,
 ) -> Result<(), SshError> {
     if existing.endpoint.format_address() != endpoint.format_address() {
         return Err(SshError::InvalidArgument(format!(
@@ -42,6 +43,12 @@ fn validate_reconnect_compatibility(
     if existing.proxy_jump != proxy_jump {
         return Err(SshError::InvalidArgument(format!(
             "session `{session_name}` is already open to `{}` with a different ProxyJump route; disconnect it first or pick another name",
+            existing.endpoint.format_address()
+        )));
+    }
+    if existing.host_key_policy.as_ref() != host_key_policy {
+        return Err(SshError::InvalidArgument(format!(
+            "session `{session_name}` is already open to `{}` with a different host-key verification policy; disconnect it first or pick another name",
             existing.endpoint.format_address()
         )));
     }
@@ -67,6 +74,7 @@ impl SshTool {
                     &target.endpoint,
                     &target.auth,
                     &target.proxy_jump,
+                    target.host_key_policy.as_ref(),
                 )?;
             }
         }
@@ -96,7 +104,7 @@ impl SshTool {
             )?;
         }
 
-        let compat = input.compat.unwrap_or(true);
+        let compat = input.compat.or(target.compat).unwrap_or(true);
         let endpoint = target.endpoint.clone();
         let host_guard = self.lock_host(&endpoint).await;
         self.drain_pending_cleanup_best_effort(&host_guard, &endpoint)
@@ -139,6 +147,8 @@ impl SshTool {
             auth,
             forwards: initial_forwards,
             proxy_jump,
+            host_key_policy,
+            compat: _,
         } = target;
 
         // Re-check session-name conflict under the host lock before contacting the remote host.
@@ -151,13 +161,14 @@ impl SshTool {
                     &endpoint,
                     &auth,
                     &proxy_jump,
+                    host_key_policy.as_ref(),
                 )?;
             }
         }
 
-        // 3. Mandatory `known_hosts` SHA-256 fingerprint verification (MITM fail-closed!).
+        // 3. Mandatory `known_hosts` / `ssh.json` SHA-256 fingerprint verification (MITM fail-closed!).
         let verified_fingerprint = self
-            .verify_endpoint_host_key(&endpoint, &proxy_jump)
+            .verify_endpoint_host_key(&endpoint, &proxy_jump, host_key_policy.as_ref())
             .await?;
 
         // 4. Open connection with explicit per-session ProxyJump hops so sibling sessions targeting
@@ -224,6 +235,7 @@ impl SshTool {
                     &endpoint,
                     &auth,
                     &proxy_jump,
+                    host_key_policy.as_ref(),
                 )?;
             }
             state.next_instance_id().map(|instance_id| {
@@ -236,6 +248,7 @@ impl SshTool {
                     host_info: Some(host_info),
                     forwards: Vec::new(),
                     verified_fingerprint,
+                    host_key_policy,
                 };
                 match state.sessions.entry(session_name) {
                     Entry::Occupied(mut entry) => {
@@ -307,7 +320,7 @@ impl SshTool {
         })
     }
 
-    pub(super) fn handle_list(&self) -> ToolOutput {
+    pub(super) fn handle_list(&self) -> Result<ToolOutput, SshError> {
         let mut sessions: Vec<SshSessionInfo> = {
             let state = self.lock_state();
             state
@@ -316,6 +329,27 @@ impl SshTool {
                 .map(ActiveSessionRecord::to_public_info)
                 .collect()
         };
+
+        if let Some(hosts_cfg) = self.load_ssh_hosts_config()? {
+            for entry in hosts_cfg.hosts.values() {
+                if sessions.iter().any(|session| session.name == entry.alias) {
+                    continue;
+                }
+                let resolved = entry.to_resolved_host()?;
+                let auth = resolved
+                    .identity_key_handle
+                    .map_or(AuthMethod::Agent, AuthMethod::KeyHandle);
+                sessions.push(SshSessionInfo {
+                    name: resolved.alias,
+                    address: resolved.endpoint.format_address(),
+                    auth: auth.public_kind().to_owned(),
+                    host_info: None,
+                    ad_hoc: false,
+                    forwards: Vec::new(),
+                    host_key_fingerprint: resolved.host_key_fingerprint,
+                });
+            }
+        }
 
         if let Some(cfg) = &self.config.ssh_config {
             for alias in cfg.concrete_aliases() {
@@ -352,7 +386,7 @@ impl SshTool {
                 .join("\n")
         };
 
-        ToolOutput {
+        Ok(ToolOutput {
             content_blocks: vec![ContentBlock::Text { text }],
             details_json: serde_json::json!({
                 "op": "list",
@@ -360,6 +394,6 @@ impl SshTool {
             }),
             is_error: false,
             artifacts: Vec::new(),
-        }
+        })
     }
 }

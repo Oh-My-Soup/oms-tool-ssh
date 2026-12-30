@@ -315,19 +315,25 @@ impl EphemeralCredentialGuard {
         }
         write_private_file(&secret_file, payload.as_slice(), 0o600)?;
 
-        let (askpass_name, askpass_body): (&str, &[u8]) = if cfg!(windows) {
-            (
-                "askpass.cmd",
-                b"@echo off\r\ntype \"%OMS_SSH_SECRET_FILE%\"\r\n",
-            )
-        } else {
-            (
-                "askpass.sh",
-                b"#!/bin/sh\nIFS= read -r pw < \"$OMS_SSH_SECRET_FILE\"\nprintf '%s\\n' \"$pw\"\n",
-            )
+        #[cfg(unix)]
+        let askpass_program = {
+            let script_path = dir.path().join("askpass.sh");
+            write_unix_private_askpass_script(
+                &script_path,
+                "#!/bin/sh\nIFS= read -r pw < \"$OMS_SSH_SECRET_FILE\"\nprintf '%s\\n' \"$pw\"\n",
+            )?;
+            script_path
         };
-        let askpass_program = dir.path().join(askpass_name);
-        write_private_file(&askpass_program, askpass_body, 0o700)?;
+        #[cfg(not(unix))]
+        let askpass_program = {
+            let script_path = dir.path().join("askpass.cmd");
+            write_private_file(
+                &script_path,
+                b"@echo off\r\ntype \"%OMS_SSH_SECRET_FILE%\"\r\n",
+                0o700,
+            )?;
+            script_path
+        };
 
         Ok(Self {
             kind: MaterializedKind::PasswordAskpass,
@@ -452,6 +458,63 @@ fn enforce_owner_private_dir(path: &Path) -> Result<(), SshError> {
             "SSH credential directory must be a real directory".to_owned(),
         ));
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_unix_private_askpass_script(path: &Path, body: &str) -> Result<(), SshError> {
+    use std::{
+        os::unix::fs::{MetadataExt as _, PermissionsExt as _},
+        process::{Command, Stdio},
+    };
+
+    // Materialize the static, secret-free askpass helper in a short-lived `/bin/sh` child so this
+    // multi-threaded process never holds a writable fd to an executable file (preventing Linux
+    // ETXTBSY failures when sibling threads concurrently fork).
+    let status = Command::new("/bin/sh")
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .args([
+            "-c",
+            r#"umask 077 && set -C && printf '%s' "$2" > "$1""#,
+            "sh",
+        ])
+        .arg(path)
+        .arg(body)
+        .status()
+        .map_err(|error| {
+            SshError::Transport(format!(
+                "failed spawning /bin/sh to materialize ephemeral askpass helper: {error}"
+            ))
+        })?;
+    if !status.success() {
+        return Err(SshError::Transport(format!(
+            "ephemeral askpass helper creation exited with status {status}"
+        )));
+    }
+
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|error| {
+        SshError::Transport(format!(
+            "failed setting 0700 permissions on ephemeral askpass helper: {error}"
+        ))
+    })?;
+    let meta = fs::symlink_metadata(path).map_err(|error| {
+        SshError::Transport(format!(
+            "failed verifying ephemeral askpass helper permissions: {error}"
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() || (meta.mode() & 0o777) != 0o700 {
+        return Err(SshError::CapabilityDenied(
+            "ephemeral askpass helper failed 0700 owner-private verification".to_owned(),
+        ));
+    }
+    oms_platform_user::private::check_private(path).map_err(|error| {
+        SshError::CapabilityDenied(format!(
+            "ephemeral askpass helper failed owner-private verification: {error}"
+        ))
+    })?;
     Ok(())
 }
 
@@ -620,7 +683,7 @@ mod tests {
             let output = std::process::Command::new(&askpass.program)
                 .env(ASKPASS_SECRET_FILE_ENV, &askpass.secret_file)
                 .output()
-                .expect("run askpass helper");
+                .expect("run askpass helper on first attempt without ETXTBSY");
             assert!(output.status.success(), "{output:?}");
             assert_eq!(
                 String::from_utf8(output.stdout).unwrap(),
@@ -631,5 +694,90 @@ mod tests {
         assert!(!askpass.secret_file.exists());
         assert!(!askpass.program.exists());
         assert!(!pw_dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn materialized_askpass_helper_executes_on_first_attempt_under_concurrent_forks() {
+        use std::{
+            process::{Command, Stdio},
+            sync::{
+                Barrier,
+                atomic::{AtomicBool, Ordering},
+            },
+            thread,
+        };
+
+        const WORKER_COUNT: usize = 4;
+        const FORK_STORM_THREADS: usize = 2;
+        const ITERATIONS_PER_WORKER: usize = 12;
+
+        let barrier = Arc::new(Barrier::new(WORKER_COUNT + FORK_STORM_THREADS));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let mut fork_handles = Vec::with_capacity(FORK_STORM_THREADS);
+        for _ in 0..FORK_STORM_THREADS {
+            let start = Arc::clone(&barrier);
+            let done = Arc::clone(&stop);
+            fork_handles.push(thread::spawn(move || {
+                start.wait();
+                while !done.load(Ordering::Acquire) {
+                    let status = Command::new("/bin/sh")
+                        .env_clear()
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .args(["-c", "true"])
+                        .status()
+                        .expect("spawn concurrent /bin/sh fork-storm child");
+                    assert!(status.success(), "fork-storm child failed: {status}");
+                }
+            }));
+        }
+
+        let mut worker_handles = Vec::with_capacity(WORKER_COUNT);
+        for worker_idx in 0..WORKER_COUNT {
+            let start = Arc::clone(&barrier);
+            worker_handles.push(thread::spawn(move || {
+                start.wait();
+                for iter in 0..ITERATIONS_PER_WORKER {
+                    let expected = format!("p@ss-{worker_idx}-{iter} 'quoted' \\slash");
+                    let password = BrokeredPassword::new(expected.clone()).expect("valid password");
+                    let guard = EphemeralCredentialGuard::materialize_password(&password)
+                        .expect("materialize password helper");
+                    let askpass = guard.askpass_config().expect("askpass config");
+                    let pw_dir = guard.private_dir().to_path_buf();
+
+                    // First-attempt execution must succeed deterministically with zero retries
+                    // even while sibling threads fork continuously (no Linux ETXTBSY).
+                    let output = Command::new(&askpass.program)
+                        .env(ASKPASS_SECRET_FILE_ENV, &askpass.secret_file)
+                        .output()
+                        .unwrap_or_else(|err| {
+                            panic!(
+                                "first-attempt askpass execution failed on worker {worker_idx} iter {iter}: {err}"
+                            )
+                        });
+                    assert!(output.status.success(), "{output:?}");
+                    assert_eq!(
+                        String::from_utf8(output.stdout).unwrap(),
+                        format!("{expected}\n")
+                    );
+
+                    drop(guard);
+                    assert!(!askpass.program.exists());
+                    assert!(!askpass.secret_file.exists());
+                    assert!(!pw_dir.exists());
+                }
+            }));
+        }
+
+        for handle in worker_handles {
+            handle.join().expect("askpass worker thread panicked");
+        }
+        stop.store(true, Ordering::Release);
+        for handle in fork_handles {
+            handle.join().expect("fork-storm thread panicked");
+        }
     }
 }
